@@ -15,6 +15,7 @@ use gpui_component::{
     progress::Progress,
     resizable::{h_resizable, resizable_panel, v_resizable},
     scroll::{ScrollableElement as _, Scrollbar, ScrollbarShow},
+    switch::Switch,
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -2404,6 +2405,43 @@ impl Ashell {
                             .tooltip(t!("quick_commands").to_string())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_quick_commands_dialog(window, cx)
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Switch::new("terminal-log-enabled-toolbar")
+                                    .small()
+                                    .tooltip(t!("terminal_log_hint").to_string())
+                                    .checked(self.config.terminal_log_enabled())
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.set_terminal_log_enabled(*checked);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.833))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t!("terminal_log_enabled").to_string()),
+                            ),
+                    )
+                    .child(
+                        Button::new("download-remote-terminal-file")
+                            .secondary()
+                            .small()
+                            .rounded(px(999.))
+                            .icon(IconName::ArrowDown)
+                            .tooltip(t!("download_remote_file").to_string())
+                            .disabled(!self.active_tab.as_ref().is_some_and(|active_id| {
+                                self.tabs.iter().any(|tab| {
+                                    &tab.id == active_id && tab.kind == TabKind::Ssh
+                                })
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_remote_file_download_dialog(window, cx);
                             })),
                     )
                     .child(

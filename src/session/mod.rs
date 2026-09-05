@@ -780,6 +780,7 @@ impl Ashell {
                 self.tabs[ix].send_backend(BackendCommand::Close);
                 self.tabs.remove(ix);
             }
+            self.cleanup_terminal_tab_resources(&id);
             return;
         };
 
@@ -839,6 +840,7 @@ impl Ashell {
                     self.tabs[ix].send_backend(BackendCommand::Close);
                     self.tabs.retain(|t| t.id != *tab_id);
                 }
+                self.cleanup_terminal_tab_resources(tab_id);
             }
             if let Some(handle) = self.sftp_handles.remove(&group.id) {
                 handle.close();
@@ -858,6 +860,7 @@ impl Ashell {
                 self.tabs[ix].send_backend(BackendCommand::Close);
                 self.tabs.retain(|t| t.id != id);
             }
+            self.cleanup_terminal_tab_resources(&id);
             if let Some(g) = self
                 .tab_groups
                 .iter_mut()

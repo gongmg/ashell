@@ -192,6 +192,8 @@ pub struct ConfigFile {
     pub right_click_copy_paste: bool,
     #[serde(default)]
     pub keyword_highlight: bool,
+    #[serde(default)]
+    pub terminal_log_enabled: bool,
     #[serde(default = "default_ui_font_family")]
     pub ui_font_family: String,
     #[serde(default = "default_terminal_font_family")]
@@ -320,6 +322,7 @@ impl Default for ConfigFile {
             ui_font_size: default_ui_font_size(),
             right_click_copy_paste: false,
             keyword_highlight: false,
+            terminal_log_enabled: false,
             ui_font_family: default_ui_font_family(),
             terminal_font_family: default_terminal_font_family(),
             title_bar_style: TitleBarStyle::default(),
@@ -788,6 +791,18 @@ impl ConfigStore {
 
     pub fn set_keyword_highlight(&mut self, val: bool) {
         self.cache.keyword_highlight = val;
+    }
+
+    pub fn terminal_log_enabled(&self) -> bool {
+        self.cache.terminal_log_enabled
+    }
+
+    pub fn set_terminal_log_enabled(&mut self, val: bool) {
+        self.cache.terminal_log_enabled = val;
+    }
+
+    pub fn terminal_log_dir(&self) -> Option<PathBuf> {
+        self.path.parent().map(|p| p.join("logs"))
     }
 
     pub fn terminal_font_family(&self) -> &str {

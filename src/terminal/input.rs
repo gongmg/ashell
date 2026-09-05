@@ -7,10 +7,11 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollDelta, ScrollWheelEvent,
     Window, px,
 };
+use rust_i18n::t;
 
 use crate::{
     Ashell, TerminalBacktabKey, TerminalTabKey,
-    terminal::{BackendCommand, encode_key},
+    terminal::{BackendCommand, TabKind, encode_key},
 };
 
 thread_local! {
@@ -114,25 +115,23 @@ impl Ashell {
             return;
         };
 
-        let content = terminal_buffer_text(tab);
+        let (_grid_start, rows) = tab.full_grid_rows();
         let title = sanitize_filename(&tab.title);
         let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let suggested_name = format!("ashell-{title}-{timestamp}.txt");
         let path_prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: false,
+            directories: true,
             multiple: false,
-            prompt: Some(suggested_name.into()),
+            prompt: Some(t!("select_download_folder").to_string().into()),
         });
 
         cx.spawn_in(window, async move |this, cx| {
             match path_prompt.await {
                 Ok(Ok(Some(mut paths))) => {
-                    if let Some(mut path) = paths.pop() {
-                        if path.extension().is_none() {
-                            path.set_extension("txt");
-                        }
-                        match std::fs::write(&path, content.as_bytes()) {
+                    if let Some(dir) = paths.pop() {
+                        let path = unique_child_path(&dir, &suggested_name);
+                        match write_terminal_buffer_rows(&path, rows) {
                             Ok(()) => {
                                 this.update(cx, |this, cx| {
                                     this.status =
@@ -149,6 +148,91 @@ impl Ashell {
                             }
                         }
                     }
+                }
+                Ok(Err(err)) => {
+                    this.update(cx, |this, cx| {
+                        this.status = format!("save picker failed: {err}").into();
+                        cx.notify();
+                    })?;
+                }
+                _ => {}
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .detach();
+    }
+
+    pub(crate) fn download_remote_terminal_file(
+        &mut self,
+        remote_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_id) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == active_id) else {
+            return;
+        };
+        if tab.kind != TabKind::Ssh {
+            self.status = t!("remote_terminal_required").to_string().into();
+            cx.notify();
+            return;
+        }
+        let remote_path = remote_path.trim().to_string();
+        if remote_path.is_empty() {
+            self.status = t!("remote_file_path_required").to_string().into();
+            cx.notify();
+            return;
+        };
+
+        let suggested_name = suggested_remote_filename(&remote_path);
+        let path_prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t!("select_download_folder").to_string().into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            match path_prompt.await {
+                Ok(Ok(Some(mut paths))) => {
+                    let Some(dir) = paths.pop() else {
+                        return Ok::<(), anyhow::Error>(());
+                    };
+                    let path = unique_child_path(&dir, &suggested_name);
+                    this.update(cx, |this, cx| {
+                        let output_file = match std::fs::File::create(&path) {
+                            Ok(file) => file,
+                            Err(err) => {
+                                this.status =
+                                    format!("{}: {err}", t!("terminal_download_failed")).into();
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        let id = uuid::Uuid::new_v4().simple().to_string();
+                        let command = remote_file_download_command(&id, &remote_path);
+                        this.terminal_file_download =
+                            Some(crate::app::TerminalFileDownloadState {
+                                tab_id: active_id.clone(),
+                                id,
+                                remote_path: remote_path.clone(),
+                                local_path: path,
+                                output_file,
+                                buffer: String::new(),
+                                started: false,
+                            });
+                        if let Some(tab) = this.tabs.iter().find(|tab| tab.id == active_id) {
+                            let mut bytes = Vec::new();
+                            bytes.extend_from_slice(b"\x15");
+                            bytes.extend_from_slice(command.as_bytes());
+                            bytes.push(b'\r');
+                            tab.send_backend(BackendCommand::Input(bytes));
+                            this.status = t!("terminal_download_started").to_string().into();
+                        }
+                        cx.notify();
+                    })?;
                 }
                 Ok(Err(err)) => {
                     this.update(cx, |this, cx| {
@@ -296,10 +380,13 @@ impl Ashell {
         }
 
         if event.prefer_character_input {
+            if event.keystroke.modifiers.platform {
+                return;
+            }
+
             if let Some(text) = event.keystroke.key_char.as_deref()
                 && !text.is_empty()
                 && !event.keystroke.modifiers.function
-                && !event.keystroke.modifiers.platform
                 && !text.is_ascii()
             {
                 self.send_terminal_input(text.as_bytes().to_vec(), window, cx);
@@ -794,13 +881,15 @@ impl Ashell {
     }
 }
 
-fn terminal_buffer_text(tab: &crate::terminal::TerminalTab) -> String {
-    let (_grid_start, rows) = tab.full_grid_rows();
-    let mut output = String::new();
-
+fn write_terminal_buffer_rows(
+    path: &std::path::Path,
+    rows: Vec<crate::terminal::FullGridRow>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
     for row in rows {
         let Some(max_col) = row.cells.iter().map(|(col, _)| *col).max() else {
-            output.push('\n');
+            file.write_all(b"\n")?;
             continue;
         };
         let mut chars = vec![' '; max_col.saturating_add(1) as usize];
@@ -813,12 +902,12 @@ fn terminal_buffer_text(tab: &crate::terminal::TerminalTab) -> String {
             }
         }
         let line = chars.into_iter().collect::<String>();
-        output.push_str(&line);
+        file.write_all(line.as_bytes())?;
         if !row.wrapped {
-            output.push('\n');
+            file.write_all(b"\n")?;
         }
     }
-    output
+    file.flush()
 }
 
 fn sanitize_filename(value: &str) -> String {
@@ -836,6 +925,57 @@ fn sanitize_filename(value: &str) -> String {
     } else {
         sanitized.chars().take(80).collect()
     }
+}
+
+fn suggested_remote_filename(remote_path: &str) -> String {
+    remote_path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.trim().is_empty())
+        .map(sanitize_filename)
+        .unwrap_or_else(|| "download".to_string())
+}
+
+fn unique_child_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf {
+    let filename = sanitize_filename(filename);
+    let candidate = dir.join(&filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let path = std::path::Path::new(&filename);
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("download");
+    let extension = path.extension().and_then(|value| value.to_str());
+
+    for ix in 1.. {
+        let name = match extension {
+            Some(extension) if !extension.is_empty() => format!("{stem}-{ix}.{extension}"),
+            _ => format!("{stem}-{ix}"),
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    unreachable!()
+}
+
+fn remote_file_download_command(id: &str, remote_path: &str) -> String {
+    format!(
+        "ASHELL_DOWNLOAD_PATH={} ASHELL_DOWNLOAD_ID={} sh -lc 'p=__ASHELL_DOWNLOAD_; s=${{p}}START_${{ASHELL_DOWNLOAD_ID}}__; e=${{p}}END_${{ASHELL_DOWNLOAD_ID}}__:; printf \"\\n%s\\n\" \"$s\"; rc=0; if [ ! -f \"$ASHELL_DOWNLOAD_PATH\" ] || [ ! -r \"$ASHELL_DOWNLOAD_PATH\" ]; then rc=66; elif command -v base64 >/dev/null 2>&1; then base64 \"$ASHELL_DOWNLOAD_PATH\" || rc=$?; elif command -v openssl >/dev/null 2>&1; then openssl base64 -in \"$ASHELL_DOWNLOAD_PATH\" || rc=$?; else rc=127; fi; printf \"\\n%s%s\\n\" \"$e\" \"$rc\"'",
+        shell_quote(remote_path),
+        shell_quote(id),
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn choose_completed_command(visible_command: Option<String>, typed: String) -> String {

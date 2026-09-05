@@ -10,7 +10,10 @@ pub mod ui;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    fs::{File, OpenOptions},
+    io::Write,
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     sync::mpsc,
     time::{Duration, Instant},
@@ -27,6 +30,7 @@ use gpui_component::{
     scroll::ScrollbarHandle,
 };
 use rust_i18n::t;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -209,6 +213,7 @@ pub(crate) enum DialogKind {
     NewSsh,
     CommandHistory,
     QuickCommands,
+    RemoteFileDownload,
 }
 
 pub struct Ashell {
@@ -253,6 +258,7 @@ pub struct Ashell {
     pub(crate) sync_status: SharedString,
     pub(crate) sftp_path_input: Entity<InputState>,
     pub(crate) sftp_filter_input: Entity<InputState>,
+    pub(crate) remote_download_path_input: Entity<InputState>,
     pub(crate) ssh_auth_method: AuthMethod,
     pub(crate) editing_session_id: Option<String>,
     pub(crate) follow_system_theme: bool,
@@ -294,6 +300,8 @@ pub struct Ashell {
     pub(crate) terminal_panel_bounds: Option<Bounds<Pixels>>,
     pub(crate) terminal_bounds: HashMap<String, Bounds<Pixels>>,
     pub(crate) command_buffers: HashMap<String, CommandInputState>,
+    pub(crate) terminal_log_files: HashMap<String, File>,
+    pub(crate) terminal_file_download: Option<TerminalFileDownloadState>,
     pub(crate) terminal_selecting: bool,
     pub(crate) dragging_splitter: Option<(Vec<usize>, usize)>, // (parent_path, child_index)
     pub(crate) drag_split_origin: Option<gpui::Point<Pixels>>,
@@ -360,6 +368,16 @@ pub struct SftpContextMenuState {
     pub(crate) remote_path: String,
     pub(crate) is_dir: bool,
     pub(crate) position: Point<Pixels>,
+}
+
+pub(crate) struct TerminalFileDownloadState {
+    pub(crate) tab_id: String,
+    pub(crate) id: String,
+    pub(crate) remote_path: String,
+    pub(crate) local_path: PathBuf,
+    pub(crate) output_file: File,
+    pub(crate) buffer: String,
+    pub(crate) started: bool,
 }
 
 impl Ashell {
@@ -438,6 +456,8 @@ impl Ashell {
         let sftp_path_input = cx.new(|cx| InputState::new(window, cx).default_value("/"));
         let sftp_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("filter_files").to_string()));
+        let remote_download_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("remote_file_path").to_string()));
         let sftp_new_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("new_folder").to_string()));
         let search_input =
@@ -547,6 +567,7 @@ impl Ashell {
             cx.subscribe_in(&session_filter_input, window, Self::on_input_event),
             cx.subscribe_in(&sftp_path_input, window, Self::on_input_event),
             cx.subscribe_in(&sftp_filter_input, window, Self::on_input_event),
+            cx.subscribe_in(&remote_download_path_input, window, Self::on_input_event),
             cx.subscribe_in(&sftp_new_folder_input, window, Self::on_input_event),
             cx.subscribe_in(&search_input, window, Self::on_input_event),
             cx.subscribe_in(&sync_endpoint_input, window, Self::on_input_event),
@@ -651,6 +672,7 @@ impl Ashell {
             sync_status: t!("sync_not_run").into(),
             sftp_path_input,
             sftp_filter_input,
+            remote_download_path_input,
             ssh_auth_method: AuthMethod::Password,
             editing_session_id: None,
             follow_system_theme,
@@ -706,6 +728,8 @@ impl Ashell {
             system_status: None,
             terminal_bounds: HashMap::new(),
             command_buffers: HashMap::new(),
+            terminal_log_files: HashMap::new(),
+            terminal_file_download: None,
             terminal_selecting: false,
             terminal_marked_text: None,
             dragging_splitter: None,
@@ -874,6 +898,8 @@ impl Ashell {
             match event {
                 BackendEvent::Output { tab_id, bytes } => {
                     output_bytes += bytes.len();
+                    let bytes = self.capture_terminal_file_download(&tab_id, &bytes);
+                    self.write_terminal_log(&tab_id, &bytes);
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.backend_initialized = true;
                         tab.feed(&bytes);
@@ -969,6 +995,16 @@ impl Ashell {
                 }
                 BackendEvent::Closed { tab_id, reason } => {
                     self.remote_sample_in_flight = false;
+                    if self
+                        .terminal_file_download
+                        .as_ref()
+                        .is_some_and(|state| state.tab_id == tab_id)
+                    {
+                        if let Some(state) = self.terminal_file_download.take() {
+                            let _ = std::fs::remove_file(state.local_path);
+                        }
+                        self.status = t!("terminal_download_failed").to_string().into();
+                    }
                     let is_stale = self
                         .tabs
                         .iter()
@@ -1091,6 +1127,142 @@ impl Ashell {
         changed
     }
 
+    pub(crate) fn set_terminal_log_enabled(&mut self, enabled: bool) {
+        self.config.set_terminal_log_enabled(enabled);
+        if let Err(err) = self.config.save() {
+            tracing::warn!("failed to save terminal log setting: {err:#}");
+        }
+        if !enabled {
+            self.terminal_log_files.clear();
+        }
+    }
+
+    fn write_terminal_log(&mut self, tab_id: &str, bytes: &[u8]) {
+        if bytes.is_empty() || !self.config.terminal_log_enabled() {
+            return;
+        }
+        let is_ssh_tab = self
+            .tabs
+            .iter()
+            .any(|tab| tab.id == tab_id && tab.kind == TabKind::Ssh);
+        if !is_ssh_tab {
+            return;
+        }
+        let Some(log_dir) = self.config.terminal_log_dir() else {
+            return;
+        };
+        if let Some(file) = self.terminal_log_files.get_mut(tab_id) {
+            if let Err(err) = file.write_all(bytes).and_then(|_| file.flush()) {
+                tracing::warn!("failed to write terminal log for {tab_id}: {err:#}");
+            }
+            return;
+        }
+        match open_terminal_log_file(&log_dir, self.terminal_log_title(tab_id)) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|_| file.flush()) {
+                    tracing::warn!("failed to write terminal log for {tab_id}: {err:#}");
+                    return;
+                }
+                self.terminal_log_files.insert(tab_id.to_string(), file);
+            }
+            Err(err) => tracing::warn!("failed to open terminal log for {tab_id}: {err:#}"),
+        }
+    }
+
+    fn capture_terminal_file_download(&mut self, tab_id: &str, bytes: &[u8]) -> Vec<u8> {
+        let Some(state) = self.terminal_file_download.as_mut() else {
+            return bytes.to_vec();
+        };
+        if state.tab_id != tab_id {
+            return bytes.to_vec();
+        }
+
+        state.buffer.push_str(&String::from_utf8_lossy(bytes));
+        let start_marker = format!("__ASHELL_DOWNLOAD_START_{}__", state.id);
+        let end_marker = format!("__ASHELL_DOWNLOAD_END_{}__:", state.id);
+        let mut visible = String::new();
+
+        if !state.started {
+            if let Some(pos) = state.buffer.find(&start_marker) {
+                visible.push_str(&state.buffer[..pos]);
+                state.buffer = state.buffer[pos + start_marker.len()..].to_string();
+                state.started = true;
+            } else {
+                let keep = start_marker.len().saturating_sub(1).min(state.buffer.len());
+                let split = state.buffer.len().saturating_sub(keep);
+                visible.push_str(&state.buffer[..split]);
+                state.buffer = state.buffer[split..].to_string();
+                return visible.into_bytes();
+            }
+        }
+
+        let mut failed = None;
+        if let Some(pos) = state.buffer.find(&end_marker) {
+            let encoded = state.buffer[..pos].to_string();
+            let after_marker = pos + end_marker.len();
+            let remainder = &state.buffer[after_marker..];
+            let line_end = remainder.find('\n').unwrap_or(remainder.len());
+            let status_code = remainder[..line_end]
+                .trim()
+                .trim_end_matches('\r')
+                .to_string();
+            let rest = if line_end < remainder.len() {
+                remainder[line_end + 1..].to_string()
+            } else {
+                String::new()
+            };
+            visible.push_str(&rest);
+
+            if let Err(err) = decode_base64_text_to_file(&mut state.output_file, &encoded) {
+                failed = Some(err.to_string());
+            }
+            let completed = self.terminal_file_download.take().unwrap();
+            let flush_result = completed.output_file.sync_all();
+            if let Some(err) = failed.as_ref() {
+                let _ = std::fs::remove_file(&completed.local_path);
+                self.status = format!("{}: {err}", t!("terminal_download_failed")).into();
+            } else if let Err(err) = flush_result {
+                let _ = std::fs::remove_file(&completed.local_path);
+                self.status = format!("{}: {err}", t!("terminal_download_failed")).into();
+            } else if status_code == "0" {
+                self.status = format!(
+                    "{}: {}",
+                    t!("terminal_download_complete"),
+                    completed.local_path.display()
+                )
+                .into();
+            } else {
+                let _ = std::fs::remove_file(&completed.local_path);
+                self.status = format!(
+                    "{}: {} ({})",
+                    t!("terminal_download_failed"),
+                    completed.remote_path,
+                    status_code
+                )
+                .into();
+            }
+        } else if let Err(err) = drain_complete_base64_lines(state) {
+            failed = Some(err.to_string());
+        }
+
+        if let Some(err) = failed {
+            if let Some(completed) = self.terminal_file_download.take() {
+                let _ = std::fs::remove_file(&completed.local_path);
+                self.status = format!("{}: {err}", t!("terminal_download_failed")).into();
+            }
+        }
+
+        visible.into_bytes()
+    }
+
+    fn terminal_log_title(&self, tab_id: &str) -> String {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.title.clone())
+            .unwrap_or_else(|| tab_id.to_string())
+    }
+
     pub(crate) fn sample_system_if_due(&mut self) -> bool {
         if self.last_system_sample.elapsed() >= SystemSampler::interval() {
             self.last_system_sample = Instant::now();
@@ -1179,6 +1351,32 @@ impl Ashell {
         self.transfers.retain(|t| t.info.id != transfer_id);
         self.config.set_transfers(self.transfers.clone());
         cx.notify();
+    }
+
+    pub(crate) fn cleanup_terminal_tab_resources(&mut self, tab_id: &str) {
+        self.command_buffers.remove(tab_id);
+        self.terminal_log_files.remove(tab_id);
+        self.terminal_scrollbars.remove(tab_id);
+        self.terminal_bounds.remove(tab_id);
+        if self.search_target_tab.as_deref() == Some(tab_id) {
+            self.search_target_tab = None;
+            self.search_matches.clear();
+            self.search_current = 0;
+        }
+        if self.system_tab_id.as_deref() == Some(tab_id) {
+            self.system_tab_id = None;
+            self.system_status = None;
+        }
+        if self
+            .terminal_file_download
+            .as_ref()
+            .is_some_and(|state| state.tab_id == tab_id)
+        {
+            if let Some(state) = self.terminal_file_download.take() {
+                let _ = std::fs::remove_file(state.local_path);
+            }
+            self.status = t!("terminal_download_failed").to_string().into();
+        }
     }
 
     pub(crate) fn retry_connection_progress(&mut self, cx: &mut Context<Self>) {
@@ -1373,5 +1571,56 @@ impl Ashell {
                 size
             );
         }
+    }
+}
+
+fn drain_complete_base64_lines(state: &mut TerminalFileDownloadState) -> anyhow::Result<()> {
+    let Some(last_newline) = state.buffer.rfind('\n') else {
+        return Ok(());
+    };
+    let complete = state.buffer[..=last_newline].to_string();
+    state.buffer = state.buffer[last_newline + 1..].to_string();
+    decode_base64_text_to_file(&mut state.output_file, &complete)
+}
+
+fn decode_base64_text_to_file(file: &mut File, text: &str) -> anyhow::Result<()> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let decoded = BASE64_STANDARD.decode(line.as_bytes())?;
+        file.write_all(&decoded)?;
+    }
+    Ok(())
+}
+
+fn open_terminal_log_file(log_dir: &PathBuf, title: String) -> std::io::Result<File> {
+    std::fs::create_dir_all(log_dir)?;
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let filename = format!("{timestamp}-{}.log", sanitize_log_filename(&title));
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join(filename))
+}
+
+fn sanitize_log_filename(value: &str) -> String {
+    let sanitized = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    if sanitized.is_empty() {
+        "terminal".to_string()
+    } else {
+        sanitized
     }
 }

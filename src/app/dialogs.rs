@@ -1,10 +1,9 @@
 use gpui::{
-    Anchor, Context, Focusable as _, FontWeight, InteractiveElement as _, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    div, prelude::FluentBuilder as _, px, rems, Anchor, Context, Focusable as _, FontWeight,
+    InteractiveElement as _, MouseButton, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::Dialog,
     h_flex,
@@ -13,13 +12,91 @@ use gpui_component::{
     progress::Progress,
     scroll::{ScrollableElement as _, Scrollbar, ScrollbarShow},
     switch::Switch,
-    v_flex,
+    v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
 };
 use rust_i18n::t;
 
-use crate::{Ashell, session::config::AuthMethod, system::format_bytes};
+use crate::{session::config::AuthMethod, system::format_bytes, Ashell};
 
 impl Ashell {
+    pub(crate) fn show_remote_file_download_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_dialog.is_some() {
+            return;
+        }
+        self.active_dialog = Some(crate::app::DialogKind::RemoteFileDownload);
+
+        let view = cx.entity();
+        let remote_path_input = self.remote_download_path_input.clone();
+        if let Some(selection) = self.active_terminal_selection_text() {
+            let selection = selection.trim().to_string();
+            if !selection.is_empty() {
+                remote_path_input.update(cx, |input, cx| {
+                    input.set_value(selection, window, cx);
+                });
+            }
+        }
+
+        window.open_dialog(cx, move |dialog: Dialog, _window, _cx| {
+            dialog
+                .title(t!("download_remote_file").to_string())
+                .w(px(520.))
+                .overlay_closable(true)
+                .on_close({
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.active_dialog = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .content({
+                    let remote_path_input = remote_path_input.clone();
+                    move |content, _window, _cx| {
+                        content.child(
+                            v_flex()
+                                .gap_3()
+                                .child(div().text_sm().child(t!("remote_file_path").to_string()))
+                                .child(Input::new(&remote_path_input).w_full()),
+                        )
+                    }
+                })
+                .footer({
+                    let view = view.clone();
+                    let remote_path_input = remote_path_input.clone();
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel")
+                                .ghost()
+                                .label(t!("cancel").to_string())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("download-remote-file-confirm")
+                                .primary()
+                                .label(t!("download").to_string())
+                                .on_click(move |_, window, cx| {
+                                    let remote_path = remote_path_input.read(cx).text().to_string();
+                                    view.update(cx, |this, cx| {
+                                        this.active_dialog = None;
+                                        this.download_remote_terminal_file(remote_path, window, cx);
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                })
+        });
+    }
+
     pub(crate) fn show_ssh_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_dialog.is_some() {
             return;
@@ -42,10 +119,13 @@ impl Ashell {
         let proxy_user_input = self.proxy_user_input.clone();
         let proxy_password_input = self.proxy_password_input.clone();
 
-        window.open_dialog(cx, move |dialog: Dialog, _window, _cx| {
+        window.open_dialog(cx, move |dialog: Dialog, window, _cx| {
+            let viewport_size = window.viewport_size();
+            let dialog_width = px((viewport_size.width.as_f32() - 32.).clamp(280., 520.));
+
             dialog
                 .title(t!("new_ssh_connection"))
-                .w(px(520.))
+                .w(dialog_width)
                 .overlay_closable(true)
                 .on_close({
                     let view = view.clone();
@@ -72,270 +152,332 @@ impl Ashell {
                     let proxy_user_input = proxy_user_input.clone();
                     let proxy_password_input = proxy_password_input.clone();
                     move |content, window, cx| {
+                        let content_max_height =
+                            px((window.viewport_size().height.as_f32() - 112.).max(240.));
+                        let credential_profiles_max_height =
+                            px((window.viewport_size().height.as_f32() * 0.28).clamp(96., 180.));
                         let is_password = view.read(cx).ssh_auth_method == AuthMethod::Password;
                         let is_editing = view.read(cx).editing_session_id.is_some();
                         let proxy_type = view.read(cx).ssh_proxy_type.clone();
                         let show_proxy_fields = proxy_type != "none";
                         content.child(
-                            v_flex()
-                                .gap_3()
-                                .child(Input::new(&session_name_input).tab_index(0))
-                                .child(Input::new(&session_group_input).tab_index(1))
-                                .child(Input::new(&host_input).tab_index(1))
+                            div()
+                                .id("ssh-dialog-scroll")
+                                .w_full()
+                                .max_h(content_max_height)
+                                .overflow_y_scroll()
                                 .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(Input::new(&port_input).w(px(96.)).tab_index(2))
-                                        .child(Input::new(&user_input).flex_1().tab_index(3)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
+                                    v_flex()
+                                        .gap_3()
+                                        .child(Input::new(&session_name_input).tab_index(0))
+                                        .child(Input::new(&session_group_input).tab_index(1))
+                                        .child(Input::new(&host_input).tab_index(1))
                                         .child(
-                                            Button::new("ssh-auth-password")
-                                                .label(t!("password").to_string())
-                                                .when(is_password, |button| button.primary())
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, _, cx| {
-                                                        this.set_ssh_auth_method(
-                                                            AuthMethod::Password,
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("ssh-auth-key")
-                                                .label(t!("key").to_string())
-                                                .when(!is_password, |button| button.primary())
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, _, cx| {
-                                                        this.set_ssh_auth_method(
-                                                            AuthMethod::Key,
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .when(is_password, |this| {
-                                    let profiles =
-                                        view.read(cx).config.credential_profiles().to_vec();
-                                    this.when(!profiles.is_empty(), |this| {
-                                        this.child(
-                                            v_flex()
+                                            h_flex()
                                                 .gap_2()
                                                 .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .child(
-                                                            t!("credential_profiles").to_string(),
-                                                        ),
+                                                    Input::new(&port_input).w(px(96.)).tab_index(2),
                                                 )
-                                                .children(profiles.into_iter().map(|profile| {
-                                                    let profile_id = profile.id.clone();
-                                                    let delete_id = profile.id.clone();
-                                                    h_flex()
+                                                .child(
+                                                    Input::new(&user_input).flex_1().tab_index(3),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .flex_wrap()
+                                                .child(
+                                                    Button::new("ssh-auth-password")
+                                                        .label(t!("password").to_string())
+                                                        .when(is_password, |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_auth_method(
+                                                                    AuthMethod::Password,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("ssh-auth-key")
+                                                        .label(t!("key").to_string())
+                                                        .when(!is_password, |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_auth_method(
+                                                                    AuthMethod::Key,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .when(is_password, |this| {
+                                            let profiles =
+                                                view.read(cx).config.credential_profiles().to_vec();
+                                            this.when(!profiles.is_empty(), |this| {
+                                                this.child(
+                                                    v_flex()
                                                         .gap_2()
                                                         .child(
-                                                            Button::new(SharedString::from(
-                                                                format!(
-                                                                    "credential-profile-{}",
-                                                                    profile.id
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .child(
+                                                                    t!("credential_profiles")
+                                                                        .to_string(),
                                                                 ),
-                                                            ))
-                                                            .small()
-                                                            .ghost()
-                                                            .flex_1()
-                                                            .justify_start()
-                                                            .label(format!(
-                                                                "{}  {}",
-                                                                profile.name, profile.user
-                                                            ))
-                                                            .on_click(window.listener_for(
-                                                                &view,
-                                                                move |this, _, window, cx| {
-                                                                    this.apply_credential_profile(
-                                                                        profile_id.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    )
-                                                                },
-                                                            )),
                                                         )
                                                         .child(
-                                                            Button::new(SharedString::from(
-                                                                format!(
-                                                                    "credential-profile-delete-{}",
-                                                                    delete_id
+                                                            div()
+                                                                .id("credential-profiles-scroll")
+                                                                .max_h(credential_profiles_max_height)
+                                                                .overflow_y_scroll()
+                                                                .child(
+                                                                    v_flex()
+                                                                        .gap_2()
+                                                                        .children(
+                                                                            profiles
+                                                                                .into_iter()
+                                                                                .map(|profile| {
+                                                                                    let profile_id =
+                                                                                        profile
+                                                                                            .id
+                                                                                            .clone();
+                                                                                    let delete_id =
+                                                                                        profile
+                                                                                            .id
+                                                                                            .clone();
+                                                                                    h_flex()
+                                                                                        .gap_2()
+                                                                                        .child(
+                                                                                            Button::new(SharedString::from(
+                                                                                                format!(
+                                                                                                    "credential-profile-{}",
+                                                                                                    profile.id
+                                                                                                ),
+                                                                                            ))
+                                                                                            .small()
+                                                                                            .ghost()
+                                                                                            .flex_1()
+                                                                                            .justify_start()
+                                                                                            .label(format!(
+                                                                                                "{}  {}",
+                                                                                                profile.name, profile.user
+                                                                                            ))
+                                                                                            .on_click(window.listener_for(
+                                                                                                &view,
+                                                                                                move |this, _, window, cx| {
+                                                                                                    this.apply_credential_profile(
+                                                                                                        profile_id.clone(),
+                                                                                                        window,
+                                                                                                        cx,
+                                                                                                    )
+                                                                                                },
+                                                                                            )),
+                                                                                        )
+                                                                                        .child(
+                                                                                            Button::new(SharedString::from(
+                                                                                                format!(
+                                                                                                    "credential-profile-delete-{}",
+                                                                                                    delete_id
+                                                                                                ),
+                                                                                            ))
+                                                                                            .small()
+                                                                                            .ghost()
+                                                                                            .icon(IconName::Close)
+                                                                                            .on_click(window.listener_for(
+                                                                                                &view,
+                                                                                                move |this, _, _, cx| {
+                                                                                                    this.config
+                                                                                                        .remove_credential_profile(
+                                                                                                            &delete_id,
+                                                                                                        );
+                                                                                                    let _ = this.config.save();
+                                                                                                    cx.notify();
+                                                                                                },
+                                                                                            )),
+                                                                                        )
+                                                                                }),
+                                                                        ),
                                                                 ),
-                                                            ))
-                                                            .small()
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                Input::new(&password_input)
+                                                    .mask_toggle()
+                                                    .tab_index(4),
+                                            )
+                                        })
+                                        .when(!is_password, |this| {
+                                            this.child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                window.listener_for(
+                                                                    &view,
+                                                                    |this, _, window, cx| {
+                                                                        this.pick_ssh_key_path(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                Input::new(&key_path_input)
+                                                                    .tab_index(4),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new("clear-key-path")
                                                             .ghost()
                                                             .icon(IconName::Close)
                                                             .on_click(window.listener_for(
                                                                 &view,
-                                                                move |this, _, _, cx| {
-                                                                    this.config
-                                                                        .remove_credential_profile(
-                                                                            &delete_id,
-                                                                        );
-                                                                    let _ = this.config.save();
-                                                                    cx.notify();
+                                                                |this, _, window, cx| {
+                                                                    Self::set_input_value(
+                                                                        &this.key_path_input,
+                                                                        "",
+                                                                        window,
+                                                                        cx,
+                                                                    );
                                                                 },
                                                             )),
-                                                        )
-                                                })),
-                                        )
-                                    })
-                                    .child(Input::new(&password_input).mask_toggle().tab_index(4))
-                                })
-                                .when(!is_password, |this| {
-                                    this.child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        window.listener_for(
-                                                            &view,
-                                                            |this, _, window, cx| {
-                                                                this.pick_ssh_key_path(window, cx);
-                                                            },
-                                                        ),
-                                                    )
-                                                    .child(
-                                                        Input::new(&key_path_input).tab_index(4),
                                                     ),
                                             )
                                             .child(
-                                                Button::new("clear-key-path")
-                                                    .ghost()
-                                                    .icon(IconName::Close)
-                                                    .on_click(window.listener_for(
-                                                        &view,
-                                                        |this, _, window, cx| {
-                                                            Self::set_input_value(
-                                                                &this.key_path_input,
-                                                                "",
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(Input::new(&key_inline_input).h(px(128.)).tab_index(5))
-                                    .child(Input::new(&passphrase_input).mask_toggle().tab_index(6))
-                                })
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(t!("proxy").to_string()),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
+                                                Input::new(&key_inline_input)
+                                                    .h(px(128.))
+                                                    .tab_index(5),
+                                            )
+                                            .child(
+                                                Input::new(&passphrase_input)
+                                                    .mask_toggle()
+                                                    .tab_index(6),
+                                            )
+                                        })
                                         .child(
-                                            Button::new("proxy-none")
-                                                .label(t!("proxy_none").to_string())
-                                                .when(proxy_type == "none", |button| {
-                                                    button.primary()
-                                                })
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, _, cx| {
-                                                        this.set_ssh_proxy_type(
-                                                            "none".to_string(),
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(t!("proxy").to_string()),
                                         )
                                         .child(
-                                            Button::new("proxy-socks5")
-                                                .label("SOCKS5")
-                                                .when(proxy_type == "socks5", |button| {
-                                                    button.primary()
-                                                })
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, _, cx| {
-                                                        this.set_ssh_proxy_type(
-                                                            "socks5".to_string(),
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
+                                            h_flex()
+                                                .gap_2()
+                                                .flex_wrap()
+                                                .child(
+                                                    Button::new("proxy-none")
+                                                        .label(t!("proxy_none").to_string())
+                                                        .when(proxy_type == "none", |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_proxy_type(
+                                                                    "none".to_string(),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("proxy-socks5")
+                                                        .label("SOCKS5")
+                                                        .when(proxy_type == "socks5", |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_proxy_type(
+                                                                    "socks5".to_string(),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("proxy-http")
+                                                        .label("HTTP")
+                                                        .when(proxy_type == "http", |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_proxy_type(
+                                                                    "http".to_string(),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                ),
                                         )
+                                        .when(show_proxy_fields, |this| {
+                                            this.child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(Input::new(&proxy_host_input).flex_1())
+                                                    .child(
+                                                        Input::new(&proxy_port_input).w(px(96.)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(Input::new(&proxy_user_input).flex_1())
+                                                    .child(
+                                                        Input::new(&proxy_password_input).flex_1(),
+                                                    ),
+                                            )
+                                        })
                                         .child(
-                                            Button::new("proxy-http")
-                                                .label("HTTP")
-                                                .when(proxy_type == "http", |button| {
-                                                    button.primary()
-                                                })
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, _, cx| {
-                                                        this.set_ssh_proxy_type(
-                                                            "http".to_string(),
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .when(show_proxy_fields, |this| {
-                                    this.child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(Input::new(&proxy_host_input).flex_1())
-                                            .child(Input::new(&proxy_port_input).w(px(96.))),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(Input::new(&proxy_user_input).flex_1())
-                                            .child(Input::new(&proxy_password_input).flex_1()),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("connect-ssh-cancel")
-                                                .label(t!("cancel").to_string())
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, window, cx| {
-                                                        this.active_dialog = None;
-                                                        window.close_dialog(cx);
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("connect-ssh-confirm")
-                                                .primary()
-                                                .label(if is_editing {
-                                                    t!("save")
-                                                } else {
-                                                    t!("connect")
-                                                })
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, window, cx| {
-                                                        this.connect_ssh(window, cx)
-                                                    },
-                                                )),
+                                            h_flex()
+                                                .justify_end()
+                                                .gap_2()
+                                                .flex_wrap()
+                                                .child(
+                                                    Button::new("connect-ssh-cancel")
+                                                        .label(t!("cancel").to_string())
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, window, cx| {
+                                                                this.active_dialog = None;
+                                                                window.close_dialog(cx);
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("connect-ssh-confirm")
+                                                        .primary()
+                                                        .label(if is_editing {
+                                                            t!("save")
+                                                        } else {
+                                                            t!("connect")
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, window, cx| {
+                                                                this.connect_ssh(window, cx)
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 ),
                         )
