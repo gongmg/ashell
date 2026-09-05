@@ -245,7 +245,9 @@ jobs:
           if [[ -n $(git status -s) ]]; then
             git add Casks/ashell.rb
             git commit -m "chore: bump ashell to v${VERSION}"
-            git push
+            if ! git push; then
+              echo "Homebrew tap push failed; continuing without blocking the release."
+            fi
           else
             echo "No changes to commit"
           fi
