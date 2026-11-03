@@ -140,6 +140,12 @@ pub struct TerminalTab {
     pub rows: u16,
     pub backend: std::sync::Arc<std::sync::Mutex<BackendTx>>,
     pub scroll_pixel_y: f32,
+    /// Last time this tab received PTY output. Used to detect live streams
+    /// before reflowing the grid on resize.
+    pub last_output_at: Option<std::time::Instant>,
+    /// Set while a resize has been deferred for this tab. Guarantees a resize
+    /// cannot be postponed forever by a stream that never breaks lines.
+    pub resize_deferred_since: Option<std::time::Instant>,
     pub(crate) highlight_cache: std::cell::RefCell<
         Option<(
             Vec<RenderCell>,
@@ -263,12 +269,15 @@ impl TerminalTab {
             rows: 30,
             backend: shared_backend,
             scroll_pixel_y: 0.0,
+            last_output_at: None,
+            resize_deferred_since: None,
             highlight_cache: std::cell::RefCell::new(None),
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.processor.advance(&mut self.term, bytes);
+        self.last_output_at = Some(std::time::Instant::now());
     }
 
     /// Send a command to the backend. Thread-safe via the shared Arc<Mutex>.
@@ -326,6 +335,45 @@ impl TerminalTab {
 
     pub fn app_cursor_mode(&self) -> bool {
         self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// True when the cursor sits at column 0, the only point where a grid
+    /// resize cannot strand the tail of a line that is still being written.
+    pub fn cursor_at_line_start(&self) -> bool {
+        self.term.renderable_content().cursor.point.column.0 == 0
+    }
+
+    /// True when this tab streamed output recently and its cursor is still
+    /// inside a line. Reflowing the grid at such a moment splits wrapped
+    /// lines at arbitrary points, so the caller should defer the resize.
+    /// The deferral is capped: full-screen apps (alternate screen) redraw
+    /// themselves on SIGWINCH and are never gated, and a stream that keeps
+    /// the cursor mid-line only postpones the resize for so long.
+    pub fn resize_would_break_stream(&mut self) -> bool {
+        const OUTPUT_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+        const MAX_RESIZE_DEFER: std::time::Duration = std::time::Duration::from_millis(1500);
+
+        let allow_now = self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !self
+                .last_output_at
+                .is_some_and(|at| at.elapsed() < OUTPUT_ACTIVE_WINDOW)
+            || self.cursor_at_line_start();
+        if allow_now {
+            self.resize_deferred_since = None;
+            return false;
+        }
+
+        let deferred_at = *self
+            .resize_deferred_since
+            .get_or_insert(std::time::Instant::now());
+        if deferred_at.elapsed() < MAX_RESIZE_DEFER {
+            true
+        } else {
+            // Cap expired: apply now and start a fresh deferral window for
+            // the next resize event.
+            self.resize_deferred_since = None;
+            false
+        }
     }
 
     pub fn render_snapshot(&self) -> RenderSnapshot {

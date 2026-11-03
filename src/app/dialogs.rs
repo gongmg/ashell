@@ -1,9 +1,10 @@
 use gpui::{
-    div, prelude::FluentBuilder as _, px, rems, Anchor, Context, Focusable as _, FontWeight,
-    InteractiveElement as _, MouseButton, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    Anchor, Context, Focusable as _, FontWeight, InteractiveElement as _, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, rems,
 };
 use gpui_component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::Dialog,
     h_flex,
@@ -12,11 +13,11 @@ use gpui_component::{
     progress::Progress,
     scroll::{ScrollableElement as _, Scrollbar, ScrollbarShow},
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
+    v_flex,
 };
 use rust_i18n::t;
 
-use crate::{session::config::AuthMethod, system::format_bytes, Ashell};
+use crate::{Ashell, session::config::AuthMethod, system::format_bytes};
 
 impl Ashell {
     pub(crate) fn show_remote_file_download_dialog(

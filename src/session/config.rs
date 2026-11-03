@@ -972,14 +972,11 @@ fn decrypt_config_secrets(cache: &mut ConfigFile, config_path: &PathBuf) -> Resu
 
 fn config_contains_encrypted_secret(cache: &ConfigFile) -> bool {
     cache.global_proxy_password.starts_with(SECRET_PREFIX)
-        || cache
-            .sessions
-            .iter()
-            .any(|session| {
-                session.password.starts_with(SECRET_PREFIX)
-                    || session.passphrase.starts_with(SECRET_PREFIX)
-                    || session.proxy_password.starts_with(SECRET_PREFIX)
-            })
+        || cache.sessions.iter().any(|session| {
+            session.password.starts_with(SECRET_PREFIX)
+                || session.passphrase.starts_with(SECRET_PREFIX)
+                || session.proxy_password.starts_with(SECRET_PREFIX)
+        })
         || cache
             .credential_profiles
             .iter()
@@ -1033,9 +1030,8 @@ fn load_or_create_secret_key(config_path: &PathBuf) -> Result<[u8; 32]> {
             OsRng.fill_bytes(&mut key);
             let key_path = secret_key_path(config_path)?;
             if let Some(parent) = key_path.parent() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create config dir {}", parent.display())
-                })?;
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create config dir {}", parent.display()))?;
             }
             fs::write(&key_path, BASE64.encode(key))
                 .with_context(|| format!("failed to write {}", key_path.display()))?;

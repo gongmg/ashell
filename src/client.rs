@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, anyhow};
 use std::io::{self, Write};
+use std::path::Path;
 
 use crate::{
     backend::ssh,
     session::config::{ConfigStore, Session},
+    sftp,
 };
 
 const USAGE: &str = r#"ashell client mode
@@ -12,6 +14,7 @@ Usage:
   ashell client list
   ashell client exec --session <name|id|host> <command...>
   ashell client logs --session <name|id|host> [--lines <n>] <path>
+  ashell client copy [--upload | --download] --session <name|id|host> <source> <destination>
   ashell client --session <name|id|host> -- <command...>
 
 Examples:
@@ -19,7 +22,15 @@ Examples:
   ashell client exec --session prod uptime
   ashell client exec --session prod "systemctl status nginx --no-pager"
   ashell client logs --session prod --lines 200 /var/log/nginx/error.log
+  ashell client copy --upload --session prod ./release.tar.gz /tmp/release.tar.gz
+  ashell client copy --download --session prod /etc/nginx/nginx.conf ./nginx.conf
 "#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyDirection {
+    Upload,
+    Download,
+}
 
 #[derive(Debug, Clone)]
 enum ClientCommand {
@@ -32,6 +43,12 @@ enum ClientCommand {
         session: String,
         path: String,
         lines: u32,
+    },
+    Copy {
+        session: String,
+        source: String,
+        destination: String,
+        direction: Option<CopyDirection>,
     },
     Help,
 }
@@ -84,6 +101,12 @@ fn run_blocking_inner(args: Vec<String>) -> Result<i32> {
             let command = format!("tail -n {lines} -- {}", shell_quote(&path));
             run_exec(&session, &command)
         }
+        ClientCommand::Copy {
+            session,
+            source,
+            destination,
+            direction,
+        } => run_copy(&session, &source, &destination, direction),
     }
 }
 
@@ -122,9 +145,58 @@ fn parse_args(args: Vec<String>) -> Result<ClientCommand> {
         "list" | "sessions" => Ok(ClientCommand::List),
         "exec" | "run" => parse_exec_args(&args[1..]),
         "logs" | "log" | "tail" => parse_logs_args(&args[1..]),
+        "copy" | "cp" => parse_copy_args(&args[1..]),
         "--session" | "-s" => parse_shorthand_exec(&args),
         unknown => Err(anyhow!("unknown client command '{unknown}'\n\n{USAGE}")),
     }
+}
+
+fn parse_copy_args(args: &[String]) -> Result<ClientCommand> {
+    let (session, rest) = take_session(args)?;
+    let mut direction = None;
+    let mut operands = Vec::new();
+
+    for value in rest {
+        match value.as_str() {
+            "--upload" | "-u" => {
+                if direction.is_some_and(|current| current != CopyDirection::Upload) {
+                    return Err(anyhow!("--upload and --download are mutually exclusive"));
+                }
+                direction = Some(CopyDirection::Upload);
+            }
+            "--download" | "-d" => {
+                if direction.is_some_and(|current| current != CopyDirection::Download) {
+                    return Err(anyhow!("--upload and --download are mutually exclusive"));
+                }
+                direction = Some(CopyDirection::Download);
+            }
+            _ => operands.push(value),
+        }
+    }
+
+    let [source, destination] = operands.as_slice() else {
+        return Err(anyhow!("copy requires <source> <destination>\n\n{USAGE}"));
+    };
+
+    Ok(ClientCommand::Copy {
+        session,
+        source: source.clone(),
+        destination: destination.clone(),
+        direction,
+    })
+}
+
+fn infer_copy_direction(source: &Path, destination: &Path) -> Option<CopyDirection> {
+    if std::fs::metadata(source).is_ok_and(|metadata| metadata.is_file()) {
+        return Some(CopyDirection::Upload);
+    }
+    if std::fs::metadata(destination).is_ok_and(|metadata| metadata.is_dir()) {
+        return Some(CopyDirection::Download);
+    }
+    if destination.parent().is_some_and(|parent| parent.is_dir()) {
+        return Some(CopyDirection::Download);
+    }
+    None
 }
 
 fn parse_exec_args(args: &[String]) -> Result<ClientCommand> {
@@ -265,6 +337,37 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn run_copy(
+    selector: &str,
+    source: &str,
+    destination: &str,
+    direction: Option<CopyDirection>,
+) -> Result<i32> {
+    let config = ConfigStore::load().context("load ashell config")?;
+    let session = resolve_session(config.sessions(), selector)?;
+    let direction = direction
+        .or_else(|| infer_copy_direction(Path::new(source), Path::new(destination)))
+        .ok_or_else(|| {
+            anyhow!("cannot determine copy direction; pass --upload or --download\n\n{USAGE}")
+        })?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("start async runtime")?;
+
+    let transferred = runtime.block_on(async {
+        match direction {
+            CopyDirection::Upload => sftp::upload_file(session, source, destination).await,
+            CopyDirection::Download => sftp::download_file(session, source, destination)
+                .await
+                .map(|path| path.display().to_string()),
+        }
+    })?;
+
+    println!("copied {source} -> {transferred}");
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +412,34 @@ mod tests {
                 assert_eq!(session, "prod");
                 assert_eq!(path, "/var/log/app.log");
                 assert_eq!(lines, 50);
+            }
+            _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn parses_copy_directions() {
+        let command = parse_args(vec![
+            "copy".into(),
+            "--upload".into(),
+            "-s".into(),
+            "prod".into(),
+            "./file".into(),
+            "/tmp/file".into(),
+        ])
+        .unwrap();
+
+        match command {
+            ClientCommand::Copy {
+                session,
+                source,
+                destination,
+                direction,
+            } => {
+                assert_eq!(session, "prod");
+                assert_eq!(source, "./file");
+                assert_eq!(destination, "/tmp/file");
+                assert_eq!(direction, Some(CopyDirection::Upload));
             }
             _ => panic!("wrong command"),
         }

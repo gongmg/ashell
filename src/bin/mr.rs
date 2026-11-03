@@ -57,8 +57,11 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.first().is_some_and(|arg| arg == "version" || arg == "-v") {
-        println!("version: 1.3.0\nlatest feature: remove local conflict branch after merge");
+    if args
+        .first()
+        .is_some_and(|arg| arg == "version" || arg == "-v")
+    {
+        println!("version: 1.4.0\nlatest feature: check unmerged version branches");
         return Ok(());
     }
     if args.first().is_some_and(|arg| arg == "help" || arg == "-h") {
@@ -79,8 +82,8 @@ fn run() -> Result<()> {
     };
 
     let commands = [
-        "create", "list", "merge", "projects", "add", "remove", "set", "get", "change",
-        "release", "build",
+        "create", "list", "merge", "projects", "add", "remove", "set", "get", "change", "release",
+        "build", "unmerged",
     ];
     if args.is_empty() || !commands.contains(&args[0].as_str()) {
         println!("Available commands:\n");
@@ -100,6 +103,7 @@ fn run() -> Result<()> {
         "change" => app.change_version(args.get(1).map(String::as_str))?,
         "release" => app.merge_version_to_release()?,
         "build" => app.handle_build(&args[1..])?,
+        "unmerged" => app.list_unmerged_version_branches(args.get(1).map(String::as_str))?,
         "merge" => app.handle_merge(&args[1..])?,
         "create" => app.handle_create(&args[1..])?,
         _ => {}
@@ -156,7 +160,10 @@ impl App {
         projects.retain(|p| {
             let keep = p.get("url").and_then(Value::as_str) != Some(project_url.as_str());
             if !keep {
-                println!("remote project {}", p.get("url").and_then(Value::as_str).unwrap_or(""));
+                println!(
+                    "remote project {}",
+                    p.get("url").and_then(Value::as_str).unwrap_or("")
+                );
             }
             keep
         });
@@ -176,7 +183,11 @@ impl App {
     }
 
     fn project_in_namespace(&self, project: &Value) -> bool {
-        let Some(namespaces) = self.config.get("gitlab_namespace").and_then(Value::as_array) else {
+        let Some(namespaces) = self
+            .config
+            .get("gitlab_namespace")
+            .and_then(Value::as_array)
+        else {
             return true;
         };
         let name = str_field(project, "name_with_namespace");
@@ -222,7 +233,10 @@ impl App {
             }
         }
         if matches.is_empty() {
-            println!("{}", red("No project match! please check your settings or authorization\n"));
+            println!(
+                "{}",
+                red("No project match! please check your settings or authorization\n")
+            );
             println!("Searched projects:\n");
             for project in projects.as_array().unwrap_or(&Vec::new()) {
                 println!("{}", str_field(project, "path"));
@@ -259,7 +273,11 @@ impl App {
                 ("description", "created by mr.py"),
                 (
                     "remove_source_branch",
-                    if remove_source_branch { "true" } else { "false" },
+                    if remove_source_branch {
+                        "true"
+                    } else {
+                        "false"
+                    },
                 ),
             ])
             .send()?;
@@ -267,10 +285,15 @@ impl App {
         let res = self.request_json(response)?;
         if let Some(web_url) = res.get("web_url").and_then(Value::as_str) {
             if res.get("changes_count").is_some_and(Value::is_null) {
-                println!("{source_branch} -> {target_branch}: will be ignored, because there is no change\n");
+                println!(
+                    "{source_branch} -> {target_branch}: will be ignored, because there is no change\n"
+                );
                 println!("Maybe you forget to push your commits or choose wrong branch\n");
                 if let Some(iid) = res.get("iid").and_then(Value::as_i64) {
-                    let close_url = format!("{}/projects/{project_id}/merge_requests/{iid}", self.api_prefix);
+                    let close_url = format!(
+                        "{}/projects/{project_id}/merge_requests/{iid}",
+                        self.api_prefix
+                    );
                     let _ = self
                         .client
                         .put(close_url)
@@ -294,7 +317,12 @@ impl App {
             .map(ToString::to_string))
     }
 
-    fn create_branch_request(&self, project_name: &str, branch_name: &str, reference: &str) -> Result<()> {
+    fn create_branch_request(
+        &self,
+        project_name: &str,
+        branch_name: &str,
+        reference: &str,
+    ) -> Result<()> {
         println!("Creating current branch...");
         let project_id = self.get_project_id(project_name)?;
         let url = format!(
@@ -347,7 +375,10 @@ impl App {
     fn merge_gitlab_mr(&self, web_url: &str) -> Result<()> {
         let (_, mr_iid, project_name) = parse_mr_url(web_url)?;
         let project_id = self.get_project_id(&project_name)?;
-        let mr_api_url = format!("{}/projects/{project_id}/merge_requests/{mr_iid}", self.api_prefix);
+        let mr_api_url = format!(
+            "{}/projects/{project_id}/merge_requests/{mr_iid}",
+            self.api_prefix
+        );
         let mr = self.request_json(
             self.client
                 .get(&mr_api_url)
@@ -357,9 +388,20 @@ impl App {
         let source = str_field(&mr, "source_branch");
         let target = str_field(&mr, "target_branch");
         confirm_yes_or_exit(&format!("Confirm to merge {source} into {target}? (Y/N)\n"))?;
-        if mr.get("has_conflicts").and_then(Value::as_bool).unwrap_or(false) {
-            println!("{}", red(&format!("Merge request {mr_iid} has conflicts and cannot be merged \n")));
-            confirm_yes_or_exit("Do you want to checkout a new branch to resolve conflicts? (Y/N)\n")?;
+        if mr
+            .get("has_conflicts")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            println!(
+                "{}",
+                red(&format!(
+                    "Merge request {mr_iid} has conflicts and cannot be merged \n"
+                ))
+            );
+            confirm_yes_or_exit(
+                "Do you want to checkout a new branch to resolve conflicts? (Y/N)\n",
+            )?;
             if run_git(&["checkout", "--track", &format!("origin/{target}")]).is_err() {
                 run_git(&["checkout", target])?;
             }
@@ -368,7 +410,9 @@ impl App {
             println!("Switching to conflict resolving branch\n");
             let conflict_branch = format!("conflict/{source}--conflict-to--{target}");
             run_git(&["checkout", "-b", &conflict_branch])?;
-            println!("Now to resolve conflicts, you just need to open your IDE or source control tool to\n`merge {source} into {conflict_branch}`");
+            println!(
+                "Now to resolve conflicts, you just need to open your IDE or source control tool to\n`merge {source} into {conflict_branch}`"
+            );
         } else {
             self.client
                 .put(format!("{mr_api_url}/merge"))
@@ -388,9 +432,14 @@ impl App {
                 "{}/projects/{project_id}/merge_requests?state=opened{scope}",
                 self.api_prefix
             );
-            let mrs = self.request_json(self.client.get(url).headers(self.headers.clone()).send()?)?;
+            let mrs =
+                self.request_json(self.client.get(url).headers(self.headers.clone()).send()?)?;
             for (index, mr) in mrs.as_array().unwrap_or(&Vec::new()).iter().enumerate() {
-                let status = if mr.get("has_conflicts").and_then(Value::as_bool).unwrap_or(false) {
+                let status = if mr
+                    .get("has_conflicts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     red("[conflict]")
                 } else {
                     green("[ok]")
@@ -408,9 +457,201 @@ impl App {
         Ok(())
     }
 
+    fn list_unmerged_version_branches(&self, arg_version: Option<&str>) -> Result<()> {
+        let version_branch = arg_version
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.config
+                    .pointer("/codebases/version")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .ok_or_else(|| anyhow!("codebases.version is missing"))?;
+        let version_token = version_token(&version_branch);
+
+        println!("Checking branches matching `{version_token}` against `{version_branch}`\n");
+
+        let projects = config_array(&self.config, "projects");
+        let mut checked = 0usize;
+        let mut missing = 0usize;
+        let mut failed = 0usize;
+        let mut unmerged_count = 0usize;
+
+        for p in projects {
+            let project_name = str_field(p, "project_name");
+            let project_id = number_field(p, "project_id")?;
+            match self.unmerged_version_branches_for_project(
+                project_id,
+                &version_branch,
+                version_token,
+            ) {
+                Ok(Some(branches)) => {
+                    checked += 1;
+                    if branches.is_empty() {
+                        println!(
+                            "{} [ok] no unmerged matching branches\n",
+                            green(project_name)
+                        );
+                        continue;
+                    }
+
+                    unmerged_count += branches.len();
+                    println!(
+                        "{} [{} unmerged matching branch(es)]",
+                        red(project_name),
+                        branches.len()
+                    );
+                    for branch in branches {
+                        let commit = branch.get("commit").unwrap_or(&Value::Null);
+                        println!(
+                            "  - {}\n    {}\n    last commit: {} {}",
+                            str_field(&branch, "name"),
+                            str_field(&branch, "web_url"),
+                            str_field(commit, "committed_date"),
+                            str_field(commit, "author_name")
+                        );
+                    }
+                    println!();
+                }
+                Ok(None) => {
+                    missing += 1;
+                    println!(
+                        "{} [version branch not found: {version_branch}]\n",
+                        red(project_name)
+                    );
+                }
+                Err(err) => {
+                    failed += 1;
+                    println!("{} [error] {err:#}\n", red(project_name));
+                }
+            }
+        }
+
+        println!(
+            "Summary: {} projects, {} version branches found, {} missing, {} failed, {} unmerged matching branch(es)",
+            projects.len(),
+            checked,
+            missing,
+            failed,
+            unmerged_count
+        );
+        Ok(())
+    }
+
+    fn unmerged_version_branches_for_project(
+        &self,
+        project_id: i64,
+        version_branch: &str,
+        version_token: &str,
+    ) -> Result<Option<Vec<Value>>> {
+        if !self.project_branch_exists(project_id, version_branch)? {
+            return Ok(None);
+        }
+
+        let mut unmerged = Vec::new();
+        for branch in self.matching_repository_branches(project_id, version_token)? {
+            let branch_name = str_field(&branch, "name");
+            if branch_name == version_branch || !branch_matches_version(branch_name, version_token)
+            {
+                continue;
+            }
+            if self.branch_has_unique_commits(project_id, version_branch, branch_name)? {
+                unmerged.push(branch);
+            }
+        }
+        unmerged.sort_by(|a, b| str_field(a, "name").cmp(str_field(b, "name")));
+        Ok(Some(unmerged))
+    }
+
+    fn project_branch_exists(&self, project_id: i64, branch: &str) -> Result<bool> {
+        let url = format!(
+            "{}/projects/{project_id}/repository/branches/{}",
+            self.api_prefix,
+            urlencoding::encode(branch)
+        );
+        let response = self.client.get(url).headers(self.headers.clone()).send()?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(true);
+        }
+        if status.as_u16() == 404 {
+            return Ok(false);
+        }
+        bail!("HTTP {status}: {}", response.text()?);
+    }
+
+    fn matching_repository_branches(
+        &self,
+        project_id: i64,
+        version_token: &str,
+    ) -> Result<Vec<Value>> {
+        let url = format!(
+            "{}/projects/{project_id}/repository/branches",
+            self.api_prefix
+        );
+        let mut branches = Vec::new();
+        let mut page = 1usize;
+        loop {
+            let page_string = page.to_string();
+            let response = self
+                .client
+                .get(&url)
+                .headers(self.headers.clone())
+                .query(&[
+                    ("search", version_token),
+                    ("per_page", "100"),
+                    ("page", page_string.as_str()),
+                ])
+                .send()?;
+            let next_page = response
+                .headers()
+                .get("X-Next-Page")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let value = self.request_json(response)?;
+            let items = value.as_array().cloned().unwrap_or_default();
+            let item_count = items.len();
+            branches.extend(items);
+            if next_page.is_empty() || item_count < 100 {
+                break;
+            }
+            page = next_page.parse().unwrap_or(page + 1);
+        }
+        Ok(branches)
+    }
+
+    fn branch_has_unique_commits(
+        &self,
+        project_id: i64,
+        target_branch: &str,
+        source_branch: &str,
+    ) -> Result<bool> {
+        let url = format!(
+            "{}/projects/{project_id}/repository/compare",
+            self.api_prefix
+        );
+        let response = self
+            .client
+            .get(url)
+            .headers(self.headers.clone())
+            .query(&[("from", target_branch), ("to", source_branch)])
+            .send()?;
+        let compare = self.request_json(response)?;
+        let commits = compare
+            .get("commits")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("unexpected compare response for {source_branch}"))?;
+        Ok(!commits.is_empty())
+    }
+
     fn change_version(&self, arg_version: Option<&str>) -> Result<()> {
         let version = arg_version
-            .or_else(|| self.config.pointer("/codebases/version").and_then(Value::as_str))
+            .or_else(|| {
+                self.config
+                    .pointer("/codebases/version")
+                    .and_then(Value::as_str)
+            })
             .ok_or_else(|| anyhow!("version is missing"))?;
         for p in config_array(&self.config, "projects") {
             let project_id = number_field(p, "project_id")?;
@@ -455,7 +696,14 @@ impl App {
                 self.api_prefix,
                 urlencoding::encode(version)
             );
-            if self.client.get(url).headers(self.headers.clone()).send()?.status().is_success() {
+            if self
+                .client
+                .get(url)
+                .headers(self.headers.clone())
+                .send()?
+                .status()
+                .is_success()
+            {
                 self.create_merge_request(project_id, version, release, false, false)?;
             }
         }
@@ -477,7 +725,9 @@ impl App {
     fn get_config(&self, args: &[String]) -> Result<()> {
         let key = args.first().ok_or_else(|| anyhow!("usage: mr get <key>"))?;
         let value = if key == "version" {
-            self.config.pointer("/codebases/version").unwrap_or(&Value::Null)
+            self.config
+                .pointer("/codebases/version")
+                .unwrap_or(&Value::Null)
         } else {
             self.config.get(key).unwrap_or(&Value::Null)
         };
@@ -493,13 +743,20 @@ impl App {
         println!("Current project_name: {project_name}\n");
         let current_branch = current_branch()?;
         if is_conflict_branch(&current_branch) {
-            println!("Conflict resolving branch detected.\nMerge request will be created and merged automatically\n");
+            println!(
+                "Conflict resolving branch detected.\nMerge request will be created and merged automatically\n"
+            );
             let web_url = self
                 .create_merge_request_from_conflict_branch(&current_branch, &project_name)?
                 .ok_or_else(|| anyhow!("merge request was not created"))?;
             self.merge_gitlab_mr(&web_url)?;
-            confirm_yes_or_exit(&format!("Do you want to remove local branch: {current_branch}? (Y/N)\n"))?;
-            run_git(&["checkout", &get_source_branch_from_conflict_branch(&current_branch)?])?;
+            confirm_yes_or_exit(&format!(
+                "Do you want to remove local branch: {current_branch}? (Y/N)\n"
+            ))?;
+            run_git(&[
+                "checkout",
+                &get_source_branch_from_conflict_branch(&current_branch)?,
+            ])?;
             run_git(&["branch", "-D", &current_branch])?;
         }
         Ok(())
@@ -524,7 +781,9 @@ impl App {
             return self.create_tag_request(&project_name, tag, reference, message);
         }
         if is_conflict_branch(&current_branch) {
-            println!("Conflict resolving branch detected.\nMerge request will be created automatically\n");
+            println!(
+                "Conflict resolving branch detected.\nMerge request will be created automatically\n"
+            );
             self.create_merge_request_from_conflict_branch(&current_branch, &project_name)?;
             return Ok(());
         }
@@ -555,11 +814,13 @@ impl App {
             codebases.get("version").unwrap_or(&Value::Null)
         );
         let target_branches = if codebase == "version" {
-            vec![codebases
-                .get("version")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("codebases.version is missing"))?
-                .to_string()]
+            vec![
+                codebases
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("codebases.version is missing"))?
+                    .to_string(),
+            ]
         } else {
             let choices = codebases
                 .get(codebase)
@@ -594,12 +855,19 @@ impl App {
                 let (server_name, url) = if rest.len() >= 2 {
                     (Some(rest[0].as_str()), rest[1].as_str())
                 } else {
-                    (None, rest.first().ok_or_else(|| anyhow!("missing build_url"))?.as_str())
+                    (
+                        None,
+                        rest.first()
+                            .ok_or_else(|| anyhow!("missing build_url"))?
+                            .as_str(),
+                    )
                 };
                 self.follow_jenkins_log_by_url(url, server_name)
             }
             [cmd, env] if cmd == "update" => self.jenkins_build_update(env),
-            [cmd, env, key, value] if cmd == "set" => self.jenkins_build_update_config(env, key, value),
+            [cmd, env, key, value] if cmd == "set" => {
+                self.jenkins_build_update_config(env, key, value)
+            }
             [cmd, env, key] if cmd == "get" => self.jenkins_build_get_config(env, key),
             [cmd, env, project @ ..] if cmd == "status" => {
                 let project = if let Some(project) = project.first() {
@@ -619,23 +887,35 @@ impl App {
             }
             [env] => self.jenkins_build(env, &current_project_name()?, None, None),
             [env, project] => self.jenkins_build(env, project, None, None),
-            [env, project, version, image_version, ..] => {
-                self.jenkins_build(env, project, Some(version.as_str()), Some(image_version.as_str()))
-            }
+            [env, project, version, image_version, ..] => self.jenkins_build(
+                env,
+                project,
+                Some(version.as_str()),
+                Some(image_version.as_str()),
+            ),
             _ => Ok(()),
         }
     }
 
     fn get_jenkins_servers(&self) -> Result<BTreeMap<String, Value>> {
-        let jenkins = self.config.get("jenkins").ok_or_else(|| anyhow!("jenkins config is missing"))?;
+        let jenkins = self
+            .config
+            .get("jenkins")
+            .ok_or_else(|| anyhow!("jenkins config is missing"))?;
         if let Some(servers) = jenkins.get("servers").and_then(Value::as_object) {
-            return Ok(servers.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            return Ok(servers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect());
         }
         Ok(BTreeMap::from([("default".to_string(), jenkins.clone())]))
     }
 
     fn get_jenkins_by_env(&self, env: &str) -> Result<JenkinsSelection> {
-        let jenkins = self.config.get("jenkins").ok_or_else(|| anyhow!("jenkins config is missing"))?;
+        let jenkins = self
+            .config
+            .get("jenkins")
+            .ok_or_else(|| anyhow!("jenkins config is missing"))?;
         if let Some((server_name, env_name)) = env.split_once('/') {
             if let Some(server) = self.get_jenkins_servers()?.get(server_name) {
                 if let Some(envs) = server.pointer(&format!("/env/{env_name}")) {
@@ -673,20 +953,29 @@ impl App {
         if matches.len() == 1 {
             return Ok(matches.remove(0));
         }
-        let choices = matches.iter().map(|m| m.server_name.clone()).collect::<Vec<_>>();
+        let choices = matches
+            .iter()
+            .map(|m| m.server_name.clone())
+            .collect::<Vec<_>>();
         let selected = choose(&format!("Choose Jenkins server for env {env}"), &choices)?;
         Ok(matches.remove(selected))
     }
 
     fn get_default_jenkins(&self) -> Result<(String, Value)> {
-        let jenkins = self.config.get("jenkins").ok_or_else(|| anyhow!("jenkins config is missing"))?;
+        let jenkins = self
+            .config
+            .get("jenkins")
+            .ok_or_else(|| anyhow!("jenkins config is missing"))?;
         let servers = self.get_jenkins_servers()?;
         if let Some(default) = jenkins.get("default").and_then(Value::as_str) {
             if let Some(server) = servers.get(default) {
                 return Ok((default.to_string(), server.clone()));
             }
         }
-        servers.into_iter().next().ok_or_else(|| anyhow!("jenkins servers config is empty"))
+        servers
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("jenkins servers config is empty"))
     }
 
     fn get_jenkins_by_url(&self, url: &str, server_name: Option<&str>) -> Result<(String, Value)> {
@@ -700,7 +989,8 @@ impl App {
         }
         let normalized_url = url.trim_end_matches('/');
         for (name, server) in servers {
-            let host = normalize_jenkins_host(server.get("host").and_then(Value::as_str).unwrap_or(""));
+            let host =
+                normalize_jenkins_host(server.get("host").and_then(Value::as_str).unwrap_or(""));
             if !host.is_empty() && normalized_url.starts_with(&host) {
                 return Ok((name, server));
             }
@@ -708,15 +998,25 @@ impl App {
         self.get_default_jenkins()
     }
 
-    fn jenkins_auth(&self, jenkins: &Value, request: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
-        request.basic_auth(str_field(jenkins, "username"), Some(str_field(jenkins, "password")))
+    fn jenkins_auth(
+        &self,
+        jenkins: &Value,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        request.basic_auth(
+            str_field(jenkins, "username"),
+            Some(str_field(jenkins, "password")),
+        )
     }
 
     fn get_jenkins_crumb(&self, jenkins: &Value) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         let host = normalize_jenkins_host(str_field(jenkins, "host"));
         let response = self
-            .jenkins_auth(jenkins, self.client.get(format!("{host}/crumbIssuer/api/json")))
+            .jenkins_auth(
+                jenkins,
+                self.client.get(format!("{host}/crumbIssuer/api/json")),
+            )
             .send()?;
         if response.status().is_success() {
             let crumb = response.json::<Value>()?;
@@ -749,8 +1049,17 @@ impl App {
         }
         let body = response.json::<Value>()?;
         let mut defs = Vec::new();
-        for prop in body.get("property").and_then(Value::as_array).unwrap_or(&Vec::new()) {
-            defs.extend(prop.get("parameterDefinitions").and_then(Value::as_array).cloned().unwrap_or_default());
+        for prop in body
+            .get("property")
+            .and_then(Value::as_array)
+            .unwrap_or(&Vec::new())
+        {
+            defs.extend(
+                prop.get("parameterDefinitions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
         }
         Ok(defs)
     }
@@ -771,7 +1080,10 @@ impl App {
         if matches.len() == 1 {
             return Ok(matches.remove(0));
         }
-        let choices = matches.iter().map(|j| str_field(j, "url").to_string()).collect::<Vec<_>>();
+        let choices = matches
+            .iter()
+            .map(|j| str_field(j, "url").to_string())
+            .collect::<Vec<_>>();
         let selected = choose("Choose job that you want to build", &choices)?;
         println!("you choose is {}", choices[selected]);
         Ok(matches.remove(selected))
@@ -809,9 +1121,12 @@ impl App {
             .and_then(Value::as_str)
             .unwrap_or("imageVersion")
             .to_string();
-        let image_value = image_version
-            .map(ToString::to_string)
-            .or_else(|| image_definition.as_ref().and_then(get_parameter_default).map(ToString::to_string));
+        let image_value = image_version.map(ToString::to_string).or_else(|| {
+            image_definition
+                .as_ref()
+                .and_then(get_parameter_default)
+                .map(ToString::to_string)
+        });
         let mut payload = BTreeMap::new();
         payload.insert(branch_param.clone(), format_branch_value(version, envs));
         if let Some(image_value) = image_value {
@@ -846,13 +1161,25 @@ impl App {
         );
         println!(
             "branch param: {} default: {}",
-            branch_def.as_ref().map(|v| str_field(v, "name")).unwrap_or("codeBranch"),
-            branch_def.as_ref().and_then(get_parameter_default).unwrap_or("")
+            branch_def
+                .as_ref()
+                .map(|v| str_field(v, "name"))
+                .unwrap_or("codeBranch"),
+            branch_def
+                .as_ref()
+                .and_then(get_parameter_default)
+                .unwrap_or("")
         );
         println!(
             "image param: {} default: {}",
-            image_def.as_ref().map(|v| str_field(v, "name")).unwrap_or("imageVersion"),
-            image_def.as_ref().and_then(get_parameter_default).unwrap_or("")
+            image_def
+                .as_ref()
+                .map(|v| str_field(v, "name"))
+                .unwrap_or("imageVersion"),
+            image_def
+                .as_ref()
+                .and_then(get_parameter_default)
+                .unwrap_or("")
         );
         for def in defs {
             println!(
@@ -865,7 +1192,12 @@ impl App {
         Ok(())
     }
 
-    fn get_queue_build_url(&self, queue_url: &str, jenkins: &Value, timeout_secs: u64) -> Result<Option<String>> {
+    fn get_queue_build_url(
+        &self,
+        queue_url: &str,
+        jenkins: &Value,
+        timeout_secs: u64,
+    ) -> Result<Option<String>> {
         if queue_url.is_empty() {
             return Ok(None);
         }
@@ -873,10 +1205,18 @@ impl App {
         println!("waiting Jenkins queue: {queue_url}");
         while Instant::now() < deadline {
             let response = self
-                .jenkins_auth(jenkins, self.client.get(format!("{}/api/json", queue_url.trim_end_matches('/'))))
+                .jenkins_auth(
+                    jenkins,
+                    self.client
+                        .get(format!("{}/api/json", queue_url.trim_end_matches('/'))),
+                )
                 .send()?;
             if !response.status().is_success() {
-                println!("get queue item error {}: {}", response.status(), response.text()?);
+                println!(
+                    "get queue item error {}: {}",
+                    response.status(),
+                    response.text()?
+                );
                 return Ok(None);
             }
             let queue = response.json::<Value>()?;
@@ -894,12 +1234,20 @@ impl App {
 
     fn get_build_result(&self, build_url: &str, jenkins: &Value) -> Result<Option<String>> {
         let response = self
-            .jenkins_auth(jenkins, self.client.get(format!("{}/api/json", build_url.trim_end_matches('/'))))
+            .jenkins_auth(
+                jenkins,
+                self.client
+                    .get(format!("{}/api/json", build_url.trim_end_matches('/'))),
+            )
             .send()?;
         if !response.status().is_success() {
             return Ok(None);
         }
-        Ok(response.json::<Value>()?.get("result").and_then(Value::as_str).map(ToString::to_string))
+        Ok(response
+            .json::<Value>()?
+            .get("result")
+            .and_then(Value::as_str)
+            .map(ToString::to_string))
     }
 
     fn follow_jenkins_build_log(&self, build_url: Option<String>, jenkins: &Value) -> Result<()> {
@@ -914,12 +1262,19 @@ impl App {
                 .jenkins_auth(
                     jenkins,
                     self.client
-                        .get(format!("{}/logText/progressiveText", build_url.trim_end_matches('/')))
+                        .get(format!(
+                            "{}/logText/progressiveText",
+                            build_url.trim_end_matches('/')
+                        ))
                         .query(&[("start", start)]),
                 )
                 .send()?;
             if !response.status().is_success() {
-                println!("get console log error {}: {}", response.status(), response.text()?);
+                println!(
+                    "get console log error {}: {}",
+                    response.status(),
+                    response.text()?
+                );
                 return Ok(());
             }
             let headers = response.headers().clone();
@@ -940,7 +1295,10 @@ impl App {
             }
             thread::sleep(Duration::from_secs(2));
         }
-        println!("\nconsole log finished, build result: {:?}", self.get_build_result(&build_url, jenkins)?);
+        println!(
+            "\nconsole log finished, build result: {:?}",
+            self.get_build_result(&build_url, jenkins)?
+        );
         Ok(())
     }
 
@@ -963,17 +1321,27 @@ impl App {
         let response = self
             .jenkins_auth(
                 &selected.server,
-                self.client
-                    .get(format!("{host}/view/{}/api/json", urlencoding::encode(view_name))),
+                self.client.get(format!(
+                    "{host}/view/{}/api/json",
+                    urlencoding::encode(view_name)
+                )),
             )
             .send()?;
         if !response.status().is_success() {
-            println!("update Jenkins jobs error {}: {}", response.status(), response.text()?);
+            println!(
+                "update Jenkins jobs error {}: {}",
+                response.status(),
+                response.text()?
+            );
             return Ok(());
         }
         let result = response.json::<Value>()?;
         let mut jobs = Vec::new();
-        for job in result.get("jobs").and_then(Value::as_array).unwrap_or(&Vec::new()) {
+        for job in result
+            .get("jobs")
+            .and_then(Value::as_array)
+            .unwrap_or(&Vec::new())
+        {
             println!("{}  {}", str_field(job, "name"), str_field(job, "url"));
             jobs.push(json!({
                 "name": str_field(job, "name"),
@@ -982,31 +1350,57 @@ impl App {
             }));
         }
         let mut config = self.config.clone();
-        if selected.server_name == "default" && config.pointer_mut(&format!("/jenkins/env/{}", selected.env_name)).is_some() {
+        if selected.server_name == "default"
+            && config
+                .pointer_mut(&format!("/jenkins/env/{}", selected.env_name))
+                .is_some()
+        {
             config["jenkins"]["env"][&selected.env_name]["jobs"] = Value::Array(jobs);
         } else {
-            config["jenkins"]["servers"][&selected.server_name]["env"][&selected.env_name]["jobs"] = Value::Array(jobs);
+            config["jenkins"]["servers"][&selected.server_name]["env"][&selected.env_name]["jobs"] =
+                Value::Array(jobs);
         }
         save_config(&config)
     }
 
-    fn jenkins_build(&self, env: &str, project: &str, version: Option<&str>, image_version: Option<&str>) -> Result<()> {
+    fn jenkins_build(
+        &self,
+        env: &str,
+        project: &str,
+        version: Option<&str>,
+        image_version: Option<&str>,
+    ) -> Result<()> {
         let selected = self.get_jenkins_by_env(env)?;
         let version = version
             .map(ToString::to_string)
-            .or_else(|| selected.envs.get("version").and_then(Value::as_str).map(ToString::to_string))
+            .or_else(|| {
+                selected
+                    .envs
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
             .ok_or_else(|| anyhow!("version is null"))?;
-        let image_version = image_version.or_else(|| selected.envs.get("image_version").and_then(Value::as_str));
+        let image_version =
+            image_version.or_else(|| selected.envs.get("image_version").and_then(Value::as_str));
         let job = self.choose_jenkins_job(&selected.envs, project)?;
         let job_url = str_field(&job, "url");
-        let (payload, _, branch_param, image_param) =
-            self.get_build_parameter_payload(job_url, &selected.envs, &version, image_version, &selected.server)?;
+        let (payload, _, branch_param, image_param) = self.get_build_parameter_payload(
+            job_url,
+            &selected.envs,
+            &version,
+            image_version,
+            &selected.server,
+        )?;
         let headers = self.get_jenkins_crumb(&selected.server)?;
         let response = self
             .jenkins_auth(
                 &selected.server,
                 self.client
-                    .post(format!("{}/buildWithParameters", job_url.trim_end_matches('/')))
+                    .post(format!(
+                        "{}/buildWithParameters",
+                        job_url.trim_end_matches('/')
+                    ))
                     .headers(headers)
                     .query(&payload),
             )
@@ -1024,17 +1418,30 @@ impl App {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let timeout = selected.envs.get("queue_timeout").and_then(Value::as_u64).unwrap_or(120);
+            let timeout = selected
+                .envs
+                .get("queue_timeout")
+                .and_then(Value::as_u64)
+                .unwrap_or(120);
             let build_url = self.get_queue_build_url(&queue_url, &selected.server, timeout)?;
             self.follow_jenkins_build_log(build_url, &selected.server)?;
         } else {
-            println!("build error return code {}: {}", response.status(), response.text()?);
+            println!(
+                "build error return code {}: {}",
+                response.status(),
+                response.text()?
+            );
             return Ok(());
         }
         self.get_project_last_build(env, project, Some(job_url))
     }
 
-    fn get_project_last_build(&self, env: &str, project: &str, job_url: Option<&str>) -> Result<()> {
+    fn get_project_last_build(
+        &self,
+        env: &str,
+        project: &str,
+        job_url: Option<&str>,
+    ) -> Result<()> {
         let selected = self.get_jenkins_by_env(env)?;
         let job_url = if let Some(job_url) = job_url {
             job_url.to_string()
@@ -1044,19 +1451,37 @@ impl App {
         let response = self
             .jenkins_auth(
                 &selected.server,
-                self.client.get(format!("{}/lastBuild/api/json?pretty=true", job_url.trim_end_matches('/'))),
+                self.client.get(format!(
+                    "{}/lastBuild/api/json?pretty=true",
+                    job_url.trim_end_matches('/')
+                )),
             )
             .send()?;
         if response.status().is_success() {
             let last = response.json::<Value>()?;
             let mut param_map = BTreeMap::new();
-            for action in last.get("actions").and_then(Value::as_array).unwrap_or(&Vec::new()) {
-                for p in action.get("parameters").and_then(Value::as_array).unwrap_or(&Vec::new()) {
-                    param_map.insert(str_field(p, "name").to_string(), p.get("value").cloned().unwrap_or(Value::Null));
+            for action in last
+                .get("actions")
+                .and_then(Value::as_array)
+                .unwrap_or(&Vec::new())
+            {
+                for p in action
+                    .get("parameters")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&Vec::new())
+                {
+                    param_map.insert(
+                        str_field(p, "name").to_string(),
+                        p.get("value").cloned().unwrap_or(Value::Null),
+                    );
                 }
             }
             let ts = last.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
-            let time = Local.timestamp_millis_opt(ts).single().map(|t| t.to_string()).unwrap_or_default();
+            let time = Local
+                .timestamp_millis_opt(ts)
+                .single()
+                .map(|t| t.to_string())
+                .unwrap_or_default();
             println!(
                 "last build status: {} jenkins: {} build time: {} params: {:?} url: {}",
                 last.get("result").unwrap_or(&Value::Null),
@@ -1072,7 +1497,11 @@ impl App {
     fn jenkins_build_update_config(&self, env: &str, key: &str, value: &str) -> Result<()> {
         let selected = self.get_jenkins_by_env(env)?;
         let mut config = self.config.clone();
-        if selected.server_name == "default" && config.pointer_mut(&format!("/jenkins/env/{}", selected.env_name)).is_some() {
+        if selected.server_name == "default"
+            && config
+                .pointer_mut(&format!("/jenkins/env/{}", selected.env_name))
+                .is_some()
+        {
             config["jenkins"]["env"][&selected.env_name][key] = Value::String(value.to_string());
         } else {
             config["jenkins"]["servers"][&selected.server_name]["env"][&selected.env_name][key] =
@@ -1092,15 +1521,20 @@ impl App {
 }
 
 fn print_help() {
-    println!("create       default create a merge\n             or create branch branchName ref\n             or create tag tagName ref message");
+    println!(
+        "create       default create a merge\n             or create branch branchName ref\n             or create tag tagName ref message"
+    );
     println!("list         show all merge request");
     println!("merge        merge url, if not arg default merge current conflict branch");
     println!("projects     show all projects");
     println!("add          add current project to mr manage");
     println!("remove       remove current project out mr manage");
-    println!("set          set current version, ex. set version version/v5.1.0, or set release uat ");
+    println!(
+        "set          set current version, ex. set version version/v5.1.0, or set release uat "
+    );
     println!("get          get current version, ex. set version");
     println!("change       show all have current version change, ex. set version version/v5.1.0 ");
+    println!("unmerged     check branches matching current version that are not merged into it");
     println!("release      create all have version branch to release version");
     println!("build        jenkins build, build update/status/params/log/set/get");
 }
@@ -1114,7 +1548,8 @@ fn config_path() -> Result<PathBuf> {
 
 fn load_config() -> Result<Value> {
     let path = config_path()?;
-    let raw = fs::read_to_string(&path).with_context(|| format!("config file was not found: {}", path.display()))?;
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("config file was not found: {}", path.display()))?;
     let config: Value = serde_json::from_str(&raw)?;
     check_config(&config)?;
     Ok(config)
@@ -1130,13 +1565,26 @@ fn check_config(config: &Value) -> Result<()> {
     if config.is_null() {
         bail!("the config file is empty");
     }
-    if config.get("gitlab_url").and_then(Value::as_str).unwrap_or("").is_empty() {
+    if config
+        .get("gitlab_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .is_empty()
+    {
         bail!("the config is missing: gitlab_url ");
     }
-    if config.get("gitlab_token").and_then(Value::as_str).unwrap_or("").is_empty() {
+    if config
+        .get("gitlab_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .is_empty()
+    {
         bail!(
             "the config is missing: gitlab_token\nyou can get your token at this page: {}/-/profile/personal_access_tokens",
-            config.get("gitlab_url").and_then(Value::as_str).unwrap_or("")
+            config
+                .get("gitlab_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
         );
     }
     if config.get("codebases").is_none() {
@@ -1160,7 +1608,9 @@ fn current_project_name() -> Result<String> {
 }
 
 fn project_repo_url() -> Result<String> {
-    let output = Command::new("git").args(["remote", "get-url", "origin"]).output()?;
+    let output = Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .output()?;
     if !output.status.success() {
         bail!("It is not in a gitlab project directory");
     }
@@ -1168,11 +1618,28 @@ fn project_repo_url() -> Result<String> {
 }
 
 fn current_branch() -> Result<String> {
-    let output = Command::new("git").args(["branch", "--show-current"]).output()?;
+    let output = Command::new("git")
+        .args(["branch", "--show-current"])
+        .output()?;
     if !output.status.success() {
         bail!("failed to get current git branch");
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn version_token(branch: &str) -> &str {
+    branch
+        .trim_end_matches('/')
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(branch)
+}
+
+fn branch_matches_version(branch: &str, version_token: &str) -> bool {
+    !version_token.is_empty()
+        && branch
+            .to_ascii_lowercase()
+            .contains(&version_token.to_ascii_lowercase())
 }
 
 fn run_git(args: &[&str]) -> Result<()> {
@@ -1189,7 +1656,9 @@ fn run_git(args: &[&str]) -> Result<()> {
 }
 
 fn is_conflict_branch(branch: &str) -> bool {
-    branch.starts_with("conflict/") && branch.contains("--conflict-to--") && get_target_branch(branch).is_ok()
+    branch.starts_with("conflict/")
+        && branch.contains("--conflict-to--")
+        && get_target_branch(branch).is_ok()
 }
 
 fn get_target_branch(branch: &str) -> Result<String> {
@@ -1234,7 +1703,12 @@ fn normalize_jenkins_build_url(url: &str) -> Result<String> {
     )
     .trim_end_matches('/')
     .to_string();
-    for suffix in ["/consoleFull", "/console", "/consoleText", "/logText/progressiveText"] {
+    for suffix in [
+        "/consoleFull",
+        "/console",
+        "/consoleText",
+        "/logText/progressiveText",
+    ] {
         if normalized.ends_with(suffix) {
             normalized.truncate(normalized.len() - suffix.len());
             break;
@@ -1245,11 +1719,17 @@ fn normalize_jenkins_build_url(url: &str) -> Result<String> {
 
 fn find_parameter_definition(defs: &[Value], aliases: &[&str]) -> Option<Value> {
     for alias in aliases {
-        if let Some(found) = defs.iter().find(|d| d.get("name").and_then(Value::as_str) == Some(*alias)) {
+        if let Some(found) = defs
+            .iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some(*alias))
+        {
             return Some(found.clone());
         }
     }
-    let lowered = aliases.iter().map(|v| v.to_ascii_lowercase()).collect::<Vec<_>>();
+    let lowered = aliases
+        .iter()
+        .map(|v| v.to_ascii_lowercase())
+        .collect::<Vec<_>>();
     defs.iter()
         .find(|d| {
             let name = str_field(d, "name").to_ascii_lowercase();
@@ -1264,7 +1744,10 @@ fn get_parameter_default(def: &Value) -> Option<&str> {
 }
 
 fn format_branch_value(version: &str, envs: &Value) -> String {
-    let prefix = envs.get("branch_prefix").and_then(Value::as_str).unwrap_or("origin/");
+    let prefix = envs
+        .get("branch_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("origin/");
     if !prefix.is_empty() && !version.starts_with(prefix) {
         format!("{prefix}{version}")
     } else {
@@ -1356,7 +1839,11 @@ fn number_field(value: &Value, key: &str) -> Result<i64> {
 }
 
 fn config_array<'a>(config: &'a Value, key: &str) -> &'a [Value] {
-    config.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+    config
+        .get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
 fn ensure_array_mut<'a>(config: &'a mut Value, key: &str) -> Result<&'a mut Vec<Value>> {

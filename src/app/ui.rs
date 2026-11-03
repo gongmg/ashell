@@ -2436,9 +2436,9 @@ impl Ashell {
                             .icon(IconName::ArrowDown)
                             .tooltip(t!("download_remote_file").to_string())
                             .disabled(!self.active_tab.as_ref().is_some_and(|active_id| {
-                                self.tabs.iter().any(|tab| {
-                                    &tab.id == active_id && tab.kind == TabKind::Ssh
-                                })
+                                self.tabs
+                                    .iter()
+                                    .any(|tab| &tab.id == active_id && tab.kind == TabKind::Ssh)
                             }))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_remote_file_download_dialog(window, cx);
@@ -3198,12 +3198,12 @@ impl Render for Ashell {
                                                         )
                                                 )
                                         )
-                                        .when(progress.failed, |this| {
-                                            this.child(
-                                                h_flex()
-                                                    .justify_end()
-                                                    .gap_2()
-                                                    .child(
+                                        .child(
+                                            h_flex()
+                                                .justify_end()
+                                                .gap_2()
+                                                .when(progress.failed, |this| {
+                                                    this.child(
                                                         Button::new("ssh-connect-progress-retry")
                                                             .primary()
                                                             .label(t!("retry").to_string())
@@ -3215,19 +3215,19 @@ impl Render for Ashell {
                                                                 },
                                                             )),
                                                     )
-                                                    .child(
-                                                        Button::new("ssh-connect-progress-close")
-                                                            .label(t!("cancel").to_string())
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.cancel_connection_progress(
-                                                                        cx,
-                                                                    )
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                        }),
+                                                })
+                                                .child(
+                                                    Button::new("ssh-connect-progress-close")
+                                                        .label(t!("cancel").to_string())
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.cancel_connection_progress(
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
                                 ),
                         ),
                 )

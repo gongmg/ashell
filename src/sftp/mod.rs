@@ -183,6 +183,9 @@ impl SftpHandle {
     }
 
     pub fn close(&self) {
+        if let Some(join) = &self.join {
+            join.abort();
+        }
         let _ = self.commands.send(SftpCommand::Close);
     }
 
@@ -897,6 +900,171 @@ async fn connect_and_authenticate(
     }
 
     Ok(Arc::new(handle))
+}
+
+pub async fn upload_file(
+    session: &Session,
+    source: impl AsRef<Path>,
+    destination: &str,
+) -> Result<String> {
+    let source = source.as_ref();
+    let source_metadata = tokio::fs::metadata(source)
+        .await
+        .with_context(|| format!("open local {}", source.display()))?;
+    if !source_metadata.is_file() {
+        return Err(anyhow!("local source is not a file: {}", source.display()));
+    }
+
+    let (handle, sftp) = connect_sftp_session(session).await?;
+    let result = async {
+        let file_name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("local source has no valid file name")?;
+        let destination = if remote_is_dir(&sftp, destination).await {
+            join_remote(destination, file_name)
+        } else {
+            destination.to_string()
+        };
+
+        if let Some(parent) = parent_dir(&destination) {
+            create_remote_dir_all(&sftp, &parent).await?;
+        }
+        copy_local_to_remote(&sftp, source, &destination).await?;
+        Ok(destination)
+    }
+    .await;
+
+    finish_sftp_session(handle, sftp, result).await
+}
+
+pub async fn download_file(
+    session: &Session,
+    source: &str,
+    destination: impl AsRef<Path>,
+) -> Result<PathBuf> {
+    let destination = destination.as_ref();
+    let (handle, sftp) = connect_sftp_session(session).await?;
+    let result = async {
+        let metadata = sftp
+            .metadata(source)
+            .await
+            .with_context(|| format!("open remote {source}"))?;
+        if remote_metadata_is_dir(&metadata) {
+            return Err(anyhow!("remote source is a directory: {source}"));
+        }
+
+        let destination = if tokio::fs::metadata(destination)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            destination.join(base_name(source))
+        } else {
+            destination.to_path_buf()
+        };
+        if let Some(parent) = destination.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .with_context(|| format!("create local {}", parent.display()))?;
+            }
+        }
+
+        copy_remote_to_local(&sftp, source, &destination).await?;
+        Ok(destination)
+    }
+    .await;
+
+    finish_sftp_session(handle, sftp, result).await
+}
+
+async fn connect_sftp_session(
+    session: &Session,
+) -> Result<(Arc<russh::client::Handle<SftpClientHandler>>, SftpSession)> {
+    let handle = connect_and_authenticate(session).await?;
+    let channel = handle
+        .channel_open_session()
+        .await
+        .context("open sftp channel")?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .context("request sftp subsystem")?;
+    let sftp = SftpSession::new(channel.into_stream())
+        .await
+        .context("sftp handshake")?;
+    Ok((handle, sftp))
+}
+
+async fn finish_sftp_session<T>(
+    handle: Arc<russh::client::Handle<SftpClientHandler>>,
+    sftp: SftpSession,
+    result: Result<T>,
+) -> Result<T> {
+    drop(sftp);
+    let _ = handle
+        .disconnect(Disconnect::ByApplication, "bye", "")
+        .await;
+    result
+}
+
+async fn remote_is_dir(sftp: &SftpSession, path: &str) -> bool {
+    sftp.metadata(path)
+        .await
+        .is_ok_and(|metadata| remote_metadata_is_dir(&metadata))
+}
+
+fn remote_metadata_is_dir(metadata: &russh_sftp::protocol::FileAttributes) -> bool {
+    let permissions = metadata.permissions.unwrap_or(0);
+    (permissions & 0o170_000) == 0o040_000
+}
+
+async fn copy_local_to_remote(sftp: &SftpSession, source: &Path, destination: &str) -> Result<()> {
+    let mut local = tokio::fs::File::open(source)
+        .await
+        .with_context(|| format!("open local {}", source.display()))?;
+    let mut remote = sftp
+        .create(destination)
+        .await
+        .with_context(|| format!("create remote {destination}"))?;
+
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let read = local.read(&mut buffer).await.context("read local file")?;
+        if read == 0 {
+            break;
+        }
+        remote
+            .write_all(&buffer[..read])
+            .await
+            .with_context(|| format!("write remote {destination}"))?;
+    }
+    remote.flush().await.context("flush remote file")?;
+    Ok(())
+}
+
+async fn copy_remote_to_local(sftp: &SftpSession, source: &str, destination: &Path) -> Result<()> {
+    let mut remote = sftp
+        .open(source)
+        .await
+        .with_context(|| format!("open remote {source}"))?;
+    let mut local = tokio::fs::File::create(destination)
+        .await
+        .with_context(|| format!("create local {}", destination.display()))?;
+
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let read = remote.read(&mut buffer).await.context("read remote file")?;
+        if read == 0 {
+            break;
+        }
+        local
+            .write_all(&buffer[..read])
+            .await
+            .with_context(|| format!("write local {}", destination.display()))?;
+    }
+    local.flush().await.context("flush local file")?;
+    Ok(())
 }
 
 fn load_session_private_key(session: &Session) -> Result<PrivateKey> {

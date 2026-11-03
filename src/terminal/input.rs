@@ -213,16 +213,15 @@ impl Ashell {
                         };
                         let id = uuid::Uuid::new_v4().simple().to_string();
                         let command = remote_file_download_command(&id, &remote_path);
-                        this.terminal_file_download =
-                            Some(crate::app::TerminalFileDownloadState {
-                                tab_id: active_id.clone(),
-                                id,
-                                remote_path: remote_path.clone(),
-                                local_path: path,
-                                output_file,
-                                buffer: String::new(),
-                                started: false,
-                            });
+                        this.terminal_file_download = Some(crate::app::TerminalFileDownloadState {
+                            tab_id: active_id.clone(),
+                            id,
+                            remote_path: remote_path.clone(),
+                            local_path: path,
+                            output_file,
+                            buffer: String::new(),
+                            started: false,
+                        });
                         if let Some(tab) = this.tabs.iter().find(|tab| tab.id == active_id) {
                             let mut bytes = Vec::new();
                             bytes.extend_from_slice(b"\x15");

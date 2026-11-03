@@ -1057,7 +1057,23 @@ impl Ashell {
         let total_cols = (width / self.terminal_cell_width()).floor().max(1.0) as u16;
         let total_rows = (height / self.terminal_line_height()).floor().max(1.0) as u16;
 
+        // Reflowing the grid while a tab is still writing a line strands the
+        // wrapped tail as a broken fragment. Wait until the cursor returns to
+        // column 0 (or the stream goes quiet) before resizing. The deferral
+        // is time-capped inside resize_would_break_stream so a resize can
+        // never be postponed forever.
+        if self
+            .tabs
+            .iter_mut()
+            .any(|tab| tab.resize_would_break_stream())
+        {
+            return;
+        }
+
         Self::resize_pane_tree(&mut self.tabs, &self.pane_root, total_cols, total_rows);
+        for tab in &mut self.tabs {
+            tab.resize_deferred_since = None;
+        }
     }
 
     fn resize_pane_tree(tabs: &mut [TerminalTab], layout: &PaneLayout, cols: u16, rows: u16) {

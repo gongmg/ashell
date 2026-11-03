@@ -210,25 +210,26 @@ impl Ashell {
         let path_prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Select File to Upload".into()),
+            multiple: true,
+            prompt: Some("Select Files to Upload".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             match path_prompt.await {
-                Ok(Ok(Some(mut paths))) => {
-                    if let Some(file) = paths.pop() {
-                        let local_path = file.to_string_lossy().to_string();
-                        tracing::info!(
-                            "[sftp] initiating upload of file '{}' to '{}'",
-                            local_path,
-                            remote_dir
-                        );
-                        handle.upload_paths(vec![local_path], remote_dir);
-                        this.update(cx, |this, cx| {
-                            this.show_transfers_dialog = true;
-                            cx.notify();
-                        })?;
-                    }
+                Ok(Ok(Some(paths))) => {
+                    let local_paths: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    tracing::info!(
+                        "[sftp] initiating upload of {} files to '{}'",
+                        local_paths.len(),
+                        remote_dir
+                    );
+                    handle.upload_paths(local_paths, remote_dir);
+                    this.update(cx, |this, cx| {
+                        this.show_transfers_dialog = true;
+                        cx.notify();
+                    })?;
                 }
                 Ok(Err(err)) => {
                     this.update(cx, |this, cx| {
@@ -254,25 +255,26 @@ impl Ashell {
         let path_prompt = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
-            multiple: false,
-            prompt: Some("Select Folder to Upload".into()),
+            multiple: true,
+            prompt: Some("Select Folders to Upload".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             match path_prompt.await {
-                Ok(Ok(Some(mut paths))) => {
-                    if let Some(folder) = paths.pop() {
-                        let local_path = folder.to_string_lossy().to_string();
-                        tracing::info!(
-                            "[sftp] initiating upload of folder '{}' to '{}'",
-                            local_path,
-                            remote_dir
-                        );
-                        handle.upload_paths(vec![local_path], remote_dir);
-                        this.update(cx, |this, cx| {
-                            this.show_transfers_dialog = true;
-                            cx.notify();
-                        })?;
-                    }
+                Ok(Ok(Some(paths))) => {
+                    let local_paths: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    tracing::info!(
+                        "[sftp] initiating upload of {} folders to '{}'",
+                        local_paths.len(),
+                        remote_dir
+                    );
+                    handle.upload_paths(local_paths, remote_dir);
+                    this.update(cx, |this, cx| {
+                        this.show_transfers_dialog = true;
+                        cx.notify();
+                    })?;
                 }
                 Ok(Err(err)) => {
                     this.update(cx, |this, cx| {

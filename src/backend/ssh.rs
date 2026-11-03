@@ -98,9 +98,31 @@ async fn run_ssh(
         ),
     });
 
-    let handle = Arc::new(tokio::sync::Mutex::new(
-        connect_and_authenticate(&tab_id, &session, &events).await?,
-    ));
+    let connect_tab_id = tab_id.clone();
+    let mut connect_future = Box::pin(connect_and_authenticate(&connect_tab_id, &session, &events));
+    // The UI can resize while authentication is still in progress. Keep the
+    // latest size and apply it to the PTY before starting the shell; dropping
+    // it leaves the local grid and remote PTY permanently out of sync.
+    let mut pending_resize: Option<(u16, u16)> = None;
+    let handle = loop {
+        tokio::select! {
+            result = &mut connect_future => {
+                break Arc::new(tokio::sync::Mutex::new(result?));
+            }
+            command = commands.recv() => {
+                match command {
+                    Some(BackendCommand::Close) | None => {
+                        tracing::info!("[ssh] connection canceled for tab {}", tab_id);
+                        return Err(anyhow!("connection canceled"));
+                    }
+                    Some(BackendCommand::Resize { cols, rows }) => {
+                        pending_resize = Some((cols.max(1), rows.max(1)));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    };
 
     let mut channel = handle
         .lock()
@@ -108,10 +130,19 @@ async fn run_ssh(
         .channel_open_session()
         .await
         .context("open session")?;
+    let locale = utf8_locale();
+    let _ = channel.set_env(false, "LANG", locale.clone()).await;
+    let _ = channel.set_env(false, "LC_CTYPE", locale).await;
     channel
         .request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[])
         .await
         .context("request pty")?;
+    if let Some((cols, rows)) = pending_resize {
+        channel
+            .window_change(cols.into(), rows.into(), 0, 0)
+            .await
+            .context("apply pending terminal resize")?;
+    }
     channel.request_shell(true).await.context("request shell")?;
 
     let _ = events.send(BackendEvent::Status {
@@ -420,9 +451,7 @@ pub(crate) async fn exec_ssh_command_streaming(
         .disconnect(Disconnect::ByApplication, "bye", "")
         .await;
 
-    Ok(SshExecOutput {
-        exit_status,
-    })
+    Ok(SshExecOutput { exit_status })
 }
 
 fn load_session_private_key(session: &Session) -> Result<PrivateKey> {
@@ -519,6 +548,14 @@ fn key_source_label(session: &Session) -> String {
         (false, true) => "inline key text".to_string(),
         (false, false) => "unknown key source".to_string(),
     }
+}
+
+fn utf8_locale() -> String {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty() && value != "C" && value != "POSIX")
+        .unwrap_or_else(|| "C.UTF-8".to_string())
 }
 
 const REMOTE_SYSTEM_PROBE: &str = r#"sh -lc '

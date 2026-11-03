@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use gpui::{
     AppContext as _, Bounds, Context, Entity, FocusHandle, Pixels, Point, SharedString, Size,
     UniformListScrollHandle, Window, point, px, size,
@@ -30,7 +31,6 @@ use gpui_component::{
     scroll::ScrollbarHandle,
 };
 use rust_i18n::t;
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -456,8 +456,8 @@ impl Ashell {
         let sftp_path_input = cx.new(|cx| InputState::new(window, cx).default_value("/"));
         let sftp_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("filter_files").to_string()));
-        let remote_download_path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("remote_file_path").to_string()));
+        let remote_download_path_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!("remote_file_path").to_string()));
         let sftp_new_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("new_folder").to_string()));
         let search_input =
