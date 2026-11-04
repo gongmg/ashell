@@ -604,7 +604,16 @@ impl TerminalTab {
     }
 
     pub fn paste_text(&mut self, text: &str) {
-        let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
+        // ConPTY (the Windows local PTY) does not recognize the bracketed
+        // paste markers on its input side and delivers them to the shell as
+        // literal keystrokes, which get echoed as `^[[200~`. Only wrap pastes
+        // that go through a real PTY (Unix local or SSH).
+        let conpty = cfg!(windows)
+            && matches!(
+                self.backend.lock().map(|b| matches!(&*b, BackendTx::Local(_))),
+                Ok(true)
+            );
+        let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE) && !conpty;
         let paste_text = text
             .replace('\x1b', "")
             .replace("\r\n", "\r")
