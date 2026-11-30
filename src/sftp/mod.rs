@@ -902,10 +902,13 @@ async fn connect_and_authenticate(
     Ok(Arc::new(handle))
 }
 
+/// Progress callback receives (transferred_bytes, total_bytes); total is 0
+/// when the size is unknown.
 pub async fn upload_file(
     session: &Session,
     source: impl AsRef<Path>,
     destination: &str,
+    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<String> {
     let source = source.as_ref();
     let source_metadata = tokio::fs::metadata(source)
@@ -914,6 +917,7 @@ pub async fn upload_file(
     if !source_metadata.is_file() {
         return Err(anyhow!("local source is not a file: {}", source.display()));
     }
+    let total_bytes = source_metadata.len();
 
     let (handle, sftp) = connect_sftp_session(session).await?;
     let result = async {
@@ -930,7 +934,7 @@ pub async fn upload_file(
         if let Some(parent) = parent_dir(&destination) {
             create_remote_dir_all(&sftp, &parent).await?;
         }
-        copy_local_to_remote(&sftp, source, &destination).await?;
+        copy_local_to_remote(&sftp, source, &destination, total_bytes, &on_progress).await?;
         Ok(destination)
     }
     .await;
@@ -942,6 +946,7 @@ pub async fn download_file(
     session: &Session,
     source: &str,
     destination: impl AsRef<Path>,
+    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<PathBuf> {
     let destination = destination.as_ref();
     let (handle, sftp) = connect_sftp_session(session).await?;
@@ -953,6 +958,7 @@ pub async fn download_file(
         if remote_metadata_is_dir(&metadata) {
             return Err(anyhow!("remote source is a directory: {source}"));
         }
+        let total_bytes = metadata.size.unwrap_or(0);
 
         let destination = if tokio::fs::metadata(destination)
             .await
@@ -970,7 +976,7 @@ pub async fn download_file(
             }
         }
 
-        copy_remote_to_local(&sftp, source, &destination).await?;
+        copy_remote_to_local(&sftp, source, &destination, total_bytes, &on_progress).await?;
         Ok(destination)
     }
     .await;
@@ -1019,7 +1025,13 @@ fn remote_metadata_is_dir(metadata: &russh_sftp::protocol::FileAttributes) -> bo
     (permissions & 0o170_000) == 0o040_000
 }
 
-async fn copy_local_to_remote(sftp: &SftpSession, source: &Path, destination: &str) -> Result<()> {
+async fn copy_local_to_remote(
+    sftp: &SftpSession,
+    source: &Path,
+    destination: &str,
+    total_bytes: u64,
+    on_progress: &(impl Fn(u64, u64) + Send + Sync),
+) -> Result<()> {
     let mut local = tokio::fs::File::open(source)
         .await
         .with_context(|| format!("open local {}", source.display()))?;
@@ -1029,6 +1041,7 @@ async fn copy_local_to_remote(sftp: &SftpSession, source: &Path, destination: &s
         .with_context(|| format!("create remote {destination}"))?;
 
     let mut buffer = vec![0u8; 128 * 1024];
+    let mut transferred = 0u64;
     loop {
         let read = local.read(&mut buffer).await.context("read local file")?;
         if read == 0 {
@@ -1038,12 +1051,20 @@ async fn copy_local_to_remote(sftp: &SftpSession, source: &Path, destination: &s
             .write_all(&buffer[..read])
             .await
             .with_context(|| format!("write remote {destination}"))?;
+        transferred += read as u64;
+        on_progress(transferred, total_bytes);
     }
     remote.flush().await.context("flush remote file")?;
     Ok(())
 }
 
-async fn copy_remote_to_local(sftp: &SftpSession, source: &str, destination: &Path) -> Result<()> {
+async fn copy_remote_to_local(
+    sftp: &SftpSession,
+    source: &str,
+    destination: &Path,
+    total_bytes: u64,
+    on_progress: &(impl Fn(u64, u64) + Send + Sync),
+) -> Result<()> {
     let mut remote = sftp
         .open(source)
         .await
@@ -1053,6 +1074,7 @@ async fn copy_remote_to_local(sftp: &SftpSession, source: &str, destination: &Pa
         .with_context(|| format!("create local {}", destination.display()))?;
 
     let mut buffer = vec![0u8; 128 * 1024];
+    let mut transferred = 0u64;
     loop {
         let read = remote.read(&mut buffer).await.context("read remote file")?;
         if read == 0 {
@@ -1062,6 +1084,8 @@ async fn copy_remote_to_local(sftp: &SftpSession, source: &str, destination: &Pa
             .write_all(&buffer[..read])
             .await
             .with_context(|| format!("write local {}", destination.display()))?;
+        transferred += read as u64;
+        on_progress(transferred, total_bytes);
     }
     local.flush().await.context("flush local file")?;
     Ok(())

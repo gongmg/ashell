@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 use crate::{
@@ -355,17 +355,101 @@ fn run_copy(
         .build()
         .context("start async runtime")?;
 
-    let transferred = runtime.block_on(async {
+    let live = std::io::stderr().is_terminal();
+    let action = match direction {
+        CopyDirection::Upload => "upload",
+        CopyDirection::Download => "download",
+    };
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(CopyProgressState {
+        label: format!("{action} {source}"),
+        start: std::time::Instant::now(),
+        last_draw: None,
+        transferred: 0,
+        total: 0,
+        drawn: false,
+    }));
+    let on_progress = {
+        let progress = std::sync::Arc::clone(&progress);
+        move |transferred: u64, total: u64| {
+            if !live {
+                return;
+            }
+            let mut state = progress.lock().expect("copy progress lock");
+            state.transferred = transferred;
+            state.total = total;
+            let now = std::time::Instant::now();
+            let done = total > 0 && transferred >= total;
+            if !done
+                && state
+                    .last_draw
+                    .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(100))
+            {
+                return;
+            }
+            state.last_draw = Some(now);
+            draw_copy_progress(&state);
+        }
+    };
+
+    let result = runtime.block_on(async {
         match direction {
-            CopyDirection::Upload => sftp::upload_file(session, source, destination).await,
-            CopyDirection::Download => sftp::download_file(session, source, destination)
+            CopyDirection::Upload => sftp::upload_file(session, source, destination, on_progress).await,
+            CopyDirection::Download => sftp::download_file(session, source, destination, on_progress)
                 .await
                 .map(|path| path.display().to_string()),
         }
-    })?;
+    });
 
+    if live {
+        let mut state = progress.lock().expect("copy progress lock");
+        if state.drawn {
+            if result.is_ok() && state.total > 0 {
+                state.transferred = state.total;
+            }
+            draw_copy_progress(&state);
+            eprintln!();
+        }
+    }
+
+    let transferred = result?;
     println!("copied {source} -> {transferred}");
     Ok(0)
+}
+
+struct CopyProgressState {
+    label: String,
+    start: std::time::Instant,
+    last_draw: Option<std::time::Instant>,
+    transferred: u64,
+    total: u64,
+    drawn: bool,
+}
+
+fn draw_copy_progress(state: &CopyProgressState) {
+    use std::io::Write as _;
+
+    let elapsed = state
+        .start
+        .elapsed()
+        .as_secs_f64()
+        .max(0.001);
+    let speed = crate::system::format_bytes((state.transferred as f64 / elapsed) as u64);
+    let transferred = crate::system::format_bytes(state.transferred);
+    let line = if state.total > 0 {
+        let pct = (state.transferred.min(state.total) * 100 / state.total) as u64;
+        format!(
+            "{}: {:>3}% {}/{} {}/s",
+            state.label,
+            pct,
+            transferred,
+            crate::system::format_bytes(state.total),
+            speed
+        )
+    } else {
+        format!("{}: {} {}/s", state.label, transferred, speed)
+    };
+    eprint!("\r{line:<60}");
+    let _ = std::io::stderr().flush();
 }
 
 #[cfg(test)]
